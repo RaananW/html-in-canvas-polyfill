@@ -41,21 +41,16 @@ export function drawOptions(args: unknown[]): { preserveElementGeometry: boolean
  * element's size in canvas grid pixels (matching native Chromium).
  */
 export function toDrawImageArgs(record: SnapshotRecord, n: number[]): number[] {
-  const [a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0, h = 0] = n;
+  const [a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g, h] = n;
+  if (n.length === 2) return [a, b, record.defaultWidth, record.defaultHeight];
+  if (n.length === 4) return [a, b, c, d];
   const kx = record.width / record.cssWidth;
   const ky = record.height / record.cssHeight;
-  const gx = record.defaultWidth / record.cssWidth;
-  const gy = record.defaultHeight / record.cssHeight;
-  switch (n.length) {
-    case 2:
-      return [a, b, record.defaultWidth, record.defaultHeight];
-    case 4:
-      return [a, b, c, d];
-    case 6:
-      return [a * kx, b * ky, c * kx, d * ky, e, f, c * gx, d * gy];
-    default:
-      return [a * kx, b * ky, c * kx, d * ky, e, f, g, h];
-  }
+  return [
+    a * kx, b * ky, c * kx, d * ky, e, f,
+    g ?? (c * record.defaultWidth) / record.cssWidth,
+    h ?? (d * record.defaultHeight) / record.cssHeight,
+  ];
 }
 
 export type Ctx2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;

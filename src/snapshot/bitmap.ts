@@ -34,7 +34,7 @@ function isClean(source: CanvasImageSource): boolean {
 /** Decodes an SVG string via a data URL (blob URLs taint the canvas in Chromium and WebKit). */
 export async function decodeSvg(svg: string, width: number, height: number): Promise<HTMLImageElement> {
   const img = new Image(width, height);
-  img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  img.src = `data:image/svg+xml;charset=utf-8,${svg.replace(/[#%\r\n\t]/g, encodeURIComponent)}`;
   await img.decode();
   return img;
 }

@@ -1,4 +1,4 @@
-import { drawElementImage, gpuRecordFor, recordFor } from './contexts/2d.js';
+import { drawableState, drawElementImage, gpuRecordFor, recordFor } from './contexts/2d.js';
 import { notSource } from './contexts/draw.js';
 import { texElementSubImage2DWith } from './contexts/webgl.js';
 import { drawElementImageToTextureWith } from './contexts/webgpu.js';
@@ -38,18 +38,6 @@ function eventHandler(target: object, type: string): void {
 /** The default draw size of a snapshot, in canvas grid pixels. */
 const defaultSize = (record: SnapshotRecord) => ({ width: record.defaultWidth, height: record.defaultHeight });
 
-function sizeOf(canvas: HTMLCanvasElement, source: unknown): { width: number; height: number } {
-  if (source instanceof ElementImage) return defaultSize(imageRecordFor(source, canvas));
-  if (!isElement(source)) throw notSource();
-  const state = nearestState(source);
-  if (!state || state.canvas !== canvas) {
-    throw invalidState('The element is not a descendant of this <canvas>.');
-  }
-  const { scaleX, scaleY } = state.measure();
-  const { width, height } = elementBoxSize(source);
-  return { width: width * scaleX, height: height * scaleY };
-}
-
 function sourceElement(source: unknown): Element {
   const element = source instanceof ElementImage ? elementImageRecord(source).element : source;
   if (!isElement(element)) throw notSource();
@@ -67,12 +55,7 @@ function geometryTarget(canvas: HTMLCanvasElement, source: unknown): { state: Ca
     syncCanvas(canvas);
     getState(canvas)?.adoptChildren();
   }
-  const state = nearestState(element);
-  if (!state || state.canvas !== canvas) {
-    throw invalidState('The element can only be drawn into its nearest ancestor <canvas>.');
-  }
-  if (!state.isDrawable(element)) throw invalidState('The element does not have the drawable attribute.');
-  return { state, element };
+  return { state: drawableState(canvas, element), element };
 }
 
 function geometryOptions(options: unknown): GeometryUpdate {
@@ -127,7 +110,15 @@ export function patch(): void {
     return createElementImage(recordFor(this, element), this);
   });
   method(canvasProto, 'getElementImageDefaultSize', function (this: HTMLCanvasElement, source: unknown) {
-    return sizeOf(this, source);
+    if (source instanceof ElementImage) return defaultSize(imageRecordFor(source, this));
+    if (!isElement(source)) throw notSource();
+    const state = nearestState(source);
+    if (!state || state.canvas !== this) {
+      throw invalidState('The element is not a descendant of this <canvas>.');
+    }
+    const { scaleX, scaleY } = state.measure();
+    const { width, height } = elementBoxSize(source);
+    return { width: width * scaleX, height: height * scaleY };
   });
   method(canvasProto, 'updateElementGeometry', function (this: HTMLCanvasElement, source: unknown, options?: unknown) {
     const update = geometryOptions(options);

@@ -10,7 +10,7 @@
 //
 // Ancestors are recorded too, because a drawable inherits from them.
 
-import { styleSheetsOf } from '../dom.js';
+import { rulesOf, styleSheetsOf } from '../dom.js';
 
 /** Which elements each selector matched; null when the page can't be analysed. */
 export type Signature = Element[][] | null;
@@ -55,10 +55,7 @@ function collect(rules: CSSRuleList, out: PageRules, seen: Set<string>): boolean
       if (!STATE.test(text)) continue;
       if (UNSUPPORTED.test(text)) return false;
       const selector = text.replace(PSEUDO_ELEMENT, '') || '*';
-      if (!seen.has(selector)) {
-        seen.add(selector);
-        out.selectors.push(selector);
-      }
+      seen.add(selector);
     } else if (typeof CSSImportRule !== 'undefined' && rule instanceof CSSImportRule) {
       const sheet = rule.styleSheet;
       if (sheet && !collectSheet(sheet, out, seen)) return false;
@@ -74,26 +71,19 @@ function collect(rules: CSSRuleList, out: PageRules, seen: Set<string>): boolean
 }
 
 function collectSheet(sheet: CSSStyleSheet, out: PageRules, seen: Set<string>): boolean {
-  let rules: CSSRuleList;
-  try {
-    rules = sheet.cssRules;
-  } catch {
-    // A cross-origin sheet can't be read.
-    return false;
-  }
+  const rules = rulesOf(sheet);
+  if (!rules) return false;
   let entry = sheets.get(sheet);
   if (!entry || entry.length !== rules.length) {
     const own: PageRules = { selectors: [], siblings: false, containers: false, key: '' };
-    entry = { length: rules.length, rules: collect(rules, own, new Set()) ? own : null };
+    const ownSeen = new Set<string>();
+    const ok = collect(rules, own, ownSeen);
+    own.selectors = [...ownSeen];
+    entry = { length: rules.length, rules: ok ? own : null };
     sheets.set(sheet, entry);
   }
   if (!entry.rules) return false;
-  for (const s of entry.rules.selectors) {
-    if (!seen.has(s)) {
-      seen.add(s);
-      out.selectors.push(s);
-    }
-  }
+  for (const s of entry.rules.selectors) seen.add(s);
   out.siblings ||= entry.rules.siblings;
   out.containers ||= entry.rules.containers;
   out.key += `${rules.length},`;
@@ -107,6 +97,7 @@ export function pageRules(doc: Document): PageRules | null {
   for (const sheet of styleSheetsOf(doc)) {
     if (!collectSheet(sheet, out, seen)) return null;
   }
+  out.selectors = [...seen];
   return out;
 }
 

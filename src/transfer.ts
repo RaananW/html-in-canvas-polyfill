@@ -154,7 +154,7 @@ const iterable = (value: unknown): value is Iterable<unknown> =>
   typeof value === 'object' && value !== null && Symbol.iterator in value;
 
 /** postMessage's transfer list: `(message, transfer)`, `(message, { transfer })`, or Window's `(message, targetOrigin, transfer)`. */
-export function sendWith(post: Post): Post {
+export function sendWith(post: Post, revive = false): Post {
   return function (this: unknown, message: unknown, ...rest: unknown[]) {
     const at = typeof rest[0] === 'string' ? 1 : 0;
     const option = rest[at];
@@ -168,21 +168,11 @@ export function sendWith(post: Post): Post {
     rest[at] = iterable(option) ? transfer : { ...(option as object), transfer };
     const result = post.call(this, encoded ? encoded.message : message, ...rest);
     // Natively a transfer detaches the source; a failed post leaves it alone.
-    encoded?.images.forEach((image) => image.close());
+    if (encoded) {
+      encoded.images.forEach((image) => image.close());
+      if (revive) return reviveMessage(result);
+    }
     return result;
-  };
-}
-
-function cloneWith(clone: typeof structuredClone): typeof structuredClone {
-  return function <T>(value: T, options?: StructuredSerializeOptions): T {
-    const sequence = options?.transfer;
-    if (!iterable(sequence)) return clone(value, options);
-    const list = [...sequence];
-    const encoded = encode(value, list);
-    if (!encoded) return clone(value, Array.isArray(sequence) ? options : { ...options, transfer: list as Transferable[] });
-    const result = clone(encoded.message, { ...options, transfer: encoded.transfer as Transferable[] });
-    encoded.images.forEach((image) => image.close());
-    return reviveMessage(result) as T;
   };
 }
 
@@ -196,7 +186,7 @@ export function patchMessaging(): void {
   }
   // Window's and a worker global's postMessage are own properties of the global.
   if (typeof g.postMessage === 'function') method(g, 'postMessage', sendWith(g.postMessage as Post));
-  if (typeof g.structuredClone === 'function') method(g, 'structuredClone', cloneWith(g.structuredClone as typeof structuredClone));
+  if (typeof g.structuredClone === 'function') method(g, 'structuredClone', sendWith(g.structuredClone as Post, true));
   const get = typeof MessageEvent === 'undefined' ? undefined : Object.getOwnPropertyDescriptor(MessageEvent.prototype, 'data')?.get;
   if (get) {
     const revived = new WeakMap<Event, unknown>();

@@ -4,7 +4,7 @@
 // SVG and convert it to a bitmap. See docs/SPIKE.md for the measurements
 // behind these choices.
 
-import { computedStyle, elementBoxSize, hiddenBox, px, styleSheetsOf, XHTML_NS } from '../dom.js';
+import { computedStyle, elementBoxSize, hiddenBox, px, rulesOf, styleSheetsOf, XHTML_NS } from '../dom.js';
 import { GEOMETRY_ATTR } from '../geometry/state.js';
 import { decodeSvg, toBitmap } from './bitmap.js';
 import {
@@ -27,17 +27,24 @@ export interface SnapshotOptions {
    */
   isBoundary?: (el: Element) => boolean;
   /** Declarations appended to the root, restoring authored values the polyfill overrides. */
-  rootStyle?: Array<[string, string]>;
+  rootStyle?: string;
   /** Reuse styles read by earlier snapshots of the same element (docs/INCREMENTAL.md). */
   styles?: { cache: StyleCache; fresh: (el: Element) => boolean };
 }
 
 const SIDES = ['top', 'right', 'bottom', 'left'] as const;
 const LOGICAL_SIDES = ['block-start', 'block-end', 'inline-start', 'inline-end'] as const;
+const BOXES = [
+  ['margin-', SIDES.map((s) => `margin-${s}`)],
+  ['padding-', SIDES.map((s) => `padding-${s}`)],
+  ['inset-', SIDES],
+] as const;
+const PHYSICAL_BOX = [...BOXES[0][1], ...BOXES[1][1]];
 /** What element geometry overrides on the elements it applies to. */
 const GEOMETRY_OVERRIDES = ['position', 'z-index', 'clip-path', 'translate', 'rotate', 'scale'];
 const TRANSFORM_PROPS = ['transform', 'transform-origin', 'perspective-origin'];
 const GRID_PROPS = ['grid-template-columns', 'grid-template-rows'];
+const SIZE_PROPS = new Set(['width', 'height', 'inline-size', 'block-size']);
 
 /**
  * Values read again for every element: getComputedStyle reports used values
@@ -46,13 +53,13 @@ const GRID_PROPS = ['grid-template-columns', 'grid-template-rows'];
  * individual transforms), whose rules change as elements are drawn.
  */
 const LAYOUT = new Set([
-  'width', 'height', 'inline-size', 'block-size',
+  ...SIZE_PROPS,
   ...TRANSFORM_PROPS,
   ...GRID_PROPS,
   ...SIDES,
   ...GEOMETRY_OVERRIDES,
-  ...['margin', 'padding'].flatMap((box) => [...SIDES, ...LOGICAL_SIDES].map((side) => `${box}-${side}`)),
-  ...LOGICAL_SIDES.map((side) => `inset-${side}`),
+  ...PHYSICAL_BOX,
+  ...BOXES.flatMap(([p]) => LOGICAL_SIDES.map((s) => p + s)),
 ]);
 
 interface StyleEntry {
@@ -60,68 +67,60 @@ interface StyleEntry {
   values: Map<string, string>;
   /** The UA default they were diffed against: a different one means the element's state changed. */
   defaults: Map<string, string>;
-  /** The declarations those values gave, without the layout ones. */
-  decls?: Array<[string, string]>;
+  /** Serialized non-layout declarations, ready for a `style` attribute. */
+  base?: string;
+  /** Serialized layout declarations for the current `layout` map; cleared when layout changes. */
+  css?: string;
   /** The layout values the last snapshot used. */
-  layout?: Map<string, string>;
+  layout: Map<string, string>;
   /** Whether the element carried `GEOMETRY_ATTR` on the previous snapshot. */
   hadGeometry?: boolean;
-}
-
-/** Physical sides for the block and inline axes, or null when the writing mode isn't one we map. */
-function logicalSides(writingMode: string, direction: string): { block: [string, string]; inline: [string, string] } | null {
-  const horizontal = writingMode === 'horizontal-tb';
-  if (!horizontal && writingMode !== 'vertical-rl' && writingMode !== 'vertical-lr') return null;
-  const block: [string, string] = horizontal ? ['top', 'bottom'] : writingMode === 'vertical-rl' ? ['right', 'left'] : ['left', 'right'];
-  const inline: [string, string] = horizontal ? ['left', 'right'] : ['top', 'bottom'];
-  if (direction === 'rtl') inline.reverse();
-  return { block, inline };
+  /** Bitmask of active pseudo-elements (1=::before, 2=::after). */
+  pseudos?: number;
 }
 
 /**
- * The layout values of a reused element. Only what can have changed is read:
- * sizes, margins and padding (percentages and auto follow layout), insets of
- * positioned elements, transforms and their origins when the box was
- * resized, grid tracks of grids, and what element geometry overrides on
- * elements that have it. Logical properties mirror the physical ones.
+ * Updates the layout values of a reused element in place, clearing `css`
+ * when any value changes. Logical properties mirror physical ones, so when no
+ * physical value changed in a mapped writing mode, none of them changed either.
  */
-function relayout(el: Element, cs: CSSStyleDeclaration, kept: StyleEntry, defaults: Map<string, string>): Map<string, string> {
-  const last = kept.layout!;
-  const out = new Map(last);
-  const value = (n: string) => kept.values.get(n) ?? defaults.get(n) ?? '';
-  const read = (n: string) => {
-    const v = cs.getPropertyValue(n);
+function relayout(el: Element, cs: CSSStyleDeclaration, kept: StyleEntry, defaults: Map<string, string>): void {
+  const out = kept.layout;
+  let changed = false;
+  const set = (n: string, v: string) => {
+    if (out.get(n) === v) return false;
     out.set(n, v);
-    return v;
+    return (changed = true);
   };
-  const resized = read('width') !== last.get('width') || read('height') !== last.get('height');
-  for (const side of SIDES) {
-    read(`margin-${side}`);
-    read(`padding-${side}`);
-  }
+  const read = (n: string) => set(n, cs.getPropertyValue(n));
+  let resized = read('width');
+  if (read('height')) resized = true;
+  for (const n of PHYSICAL_BOX) read(n);
   const geometry = el.hasAttribute(GEOMETRY_ATTR);
   const checkGeometry = geometry || !!kept.hadGeometry;
   kept.hadGeometry = geometry;
   if (checkGeometry) for (const n of GEOMETRY_OVERRIDES) read(n);
   if (checkGeometry || out.get('position') !== 'static') for (const side of SIDES) read(side);
   if (checkGeometry || resized) for (const n of TRANSFORM_PROPS) read(n);
+  const value = (n: string) => kept.values.get(n) ?? defaults.get(n) ?? '';
   if (value('display').includes('grid')) for (const n of GRID_PROPS) read(n);
-  const sides = logicalSides(value('writing-mode'), value('direction'));
-  for (const name of layoutNames!) {
-    const m = /^(margin|padding|inset)-(block|inline)-(start|end)$/.exec(name);
-    if (!m && name !== 'inline-size' && name !== 'block-size') continue;
-    if (!sides) {
-      read(name);
-    } else if (m) {
-      const side = sides[m[2] as 'block' | 'inline'][m[3] === 'start' ? 0 : 1];
-      out.set(name, out.get(m[1] === 'inset' ? side : `${m[1]}-${side}`)!);
-    } else {
-      const horizontal = sides.block[0] === 'top';
-      out.set(name, out.get((name === 'inline-size') === horizontal ? 'width' : 'height')!);
-    }
+  const wm = value('writing-mode');
+  const horiz = wm === 'horizontal-tb';
+  const mapped = horiz || wm === 'vertical-rl' || wm === 'vertical-lr';
+  if (!mapped || changed) {
+    const rtl = value('direction') === 'rtl';
+    // In SIDES [top=0, right=1, bottom=2, left=3], opposite side is index ^ 2.
+    const bs = horiz ? 0 : wm === 'vertical-rl' ? 1 : 3;
+    const is = horiz ? (rtl ? 1 : 3) : rtl ? 2 : 0;
+    const sides = [bs, bs ^ 2, is, is ^ 2];
+    const update = (n: string, phys: string) => {
+      if (out.has(n)) set(n, mapped ? out.get(phys)! : cs.getPropertyValue(n));
+    };
+    update('inline-size', horiz ? 'width' : 'height');
+    update('block-size', horiz ? 'height' : 'width');
+    for (const [p, phys] of BOXES) for (let i = 0; i < 4; i++) update(p + LOGICAL_SIDES[i]!, phys[sides[i]!]!);
   }
-  kept.layout = out;
-  return out;
+  if (changed) kept.css = undefined;
 }
 
 /** Computed values by name. */
@@ -131,13 +130,23 @@ interface Style {
 
 /** A computed style as readStyle returns it. */
 interface ReadStyle extends Style {
-  /** The whole style, when it was read in full. */
+  /** The whole style, when read uncached (SVG or incremental disabled). */
   map: Map<string, string> | null;
+  /** The UA defaults this element was diffed against. */
+  defaults: Map<string, string>;
   /** What the cache keeps for it. */
   entry: StyleEntry | undefined;
 }
 
 let layoutNames: string[] | null = null;
+let nonLayoutNames: string[] | null = null;
+let inheritedNames: Set<string> | null = null;
+
+const isTextInput = (el: Element) => el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
+const hasContent = (c: string) => c !== 'none' && c !== 'normal' && c !== '';
+const pseudoMask = (el: Element) =>
+  (hasContent(computedStyle(el, '::before').content) ? 1 : 0) |
+  (hasContent(computedStyle(el, '::after').content) ? 2 : 0);
 
 /** Styles kept between snapshots, per element and pseudo-element. */
 export class StyleCache {
@@ -168,18 +177,20 @@ export class StyleCache {
   }
 
   /**
-   * Reads `el`'s style in full and compares it with what's kept: false when
-   * a value the cache would reuse has changed (or the element's UA default
-   * has), so the kept entry is stale.
+   * Reads `el`'s style and compares it with what's kept: false when a value
+   * the cache would reuse (or its pseudo-elements or UA default) has changed,
+   * so the kept entry is stale.
    */
   check(el: Element, pseudo: string | null): boolean {
     const kept = this.get(el, pseudo);
     if (!kept || !el.isConnected) return true;
-    if (getDefaultStyle(el, pseudo) !== kept.defaults) return false;
-    const map = styleToMap(computedStyle(el, pseudo), this.customProps, false);
-    for (const [name, value] of map) {
-      if (LAYOUT.has(name)) continue;
-      if (value !== (kept.values.get(name) ?? kept.defaults.get(name))) return false;
+    const cs = computedStyle(el, pseudo);
+    if (getDefaultStyle(el, pseudo, cs) !== kept.defaults) return false;
+    if (!pseudo && kept.pseudos !== undefined && pseudoMask(el) !== kept.pseudos) return false;
+    for (const names of [nonLayoutNames!, this.customProps]) {
+      for (const name of names) {
+        if (cs.getPropertyValue(name) !== (kept.values.get(name) ?? kept.defaults.get(name) ?? '')) return false;
+      }
     }
     return true;
   }
@@ -242,18 +253,25 @@ const NOT_PAINTED =
 const SVG_ONLY =
   /^(?:fill|stroke|marker|stop-|flood-|lighting-color$|shape-rendering$|vector-effect$|dominant-baseline$|alignment-baseline$|baseline-shift$|text-anchor$|color-rendering$|color-interpolation$|clip-rule$|(?:cx|cy|r|rx|ry|x|y|d)$|buffered-rendering$|mask-type$)/;
 
+function initStandardNames(cs: CSSStyleDeclaration): void {
+  if (standardNames) return;
+  const all: string[] = [];
+  for (let i = 0; i < cs.length; i++) if (!cs[i]!.startsWith('--') && !NOT_PAINTED.test(cs[i]!)) all.push(cs[i]!);
+  const html = all.filter((name) => !SVG_ONLY.test(name));
+  standardNames = { svg: all, html };
+  layoutNames = html.filter((n) => LAYOUT.has(n));
+  nonLayoutNames = html.filter((n) => !LAYOUT.has(n));
+  inheritedNames = new Set(all.filter(isInherited));
+}
+
 // Enumerating a computed style also yields every inherited custom property;
 // design systems put hundreds on :root (Strata: ~300), tripling the cost.
 // Computed values are already var()-resolved, so only custom properties used
 // by verbatim-copied rules are read.
 function styleToMap(cs: CSSStyleDeclaration, custom: ReadonlySet<string> = EMPTY, svg = false): Map<string, string> {
-  if (!standardNames) {
-    const all: string[] = [];
-    for (let i = 0; i < cs.length; i++) if (!cs[i]!.startsWith('--') && !NOT_PAINTED.test(cs[i]!)) all.push(cs[i]!);
-    standardNames = { svg: all, html: all.filter((name) => !SVG_ONLY.test(name)) };
-  }
+  initStandardNames(cs);
   const map = new Map<string, string>();
-  for (const name of svg ? standardNames.svg : standardNames.html) map.set(name, cs.getPropertyValue(name));
+  for (const name of svg ? standardNames!.svg : standardNames!.html) map.set(name, cs.getPropertyValue(name));
   for (const name of custom) {
     const v = cs.getPropertyValue(name);
     if (v) map.set(name, v);
@@ -268,58 +286,77 @@ const EMPTY: ReadonlySet<string> = new Set();
  * With a cache, an element that can't have changed is rebuilt from the values
  * kept last time, its UA default and a fresh read of the layout values.
  */
-function readStyle(el: Element, pseudo: string | null, ctx: CloneContext): ReadStyle {
-  const cs = computedStyle(el, pseudo);
+function readStyle(
+  el: Element,
+  pseudo: string | null,
+  ctx: CloneContext,
+  cs: CSSStyleDeclaration = computedStyle(el, pseudo),
+): ReadStyle {
   const svg = el instanceof SVGElement;
   const styles = ctx.styles;
-  const whole = (map: Map<string, string>, entry?: StyleEntry): ReadStyle => ({ get: (n) => map.get(n), map, entry });
+  const defaults = getDefaultStyle(el, pseudo, cs);
   // SVG geometry properties keep their own rules; SVG is read in full.
-  if (!styles || svg) return whole(styleToMap(cs, ctx.customProps, svg));
-  const defaults = getDefaultStyle(el, pseudo);
-  const kept = styles.cache.get(el, pseudo);
-  let style: ReadStyle;
-  if (kept?.decls && kept.defaults === defaults && !styles.fresh(el)) {
+  if (!styles || svg) {
+    const map = styleToMap(cs, ctx.customProps, svg);
+    return { get: (n) => map.get(n), map, defaults, entry: undefined };
+  }
+  initStandardNames(cs);
+  let entry = styles.cache.get(el, pseudo);
+  if (entry?.base !== undefined && entry.defaults === defaults && !styles.fresh(el)) {
     styles.cache.reused++;
     styles.cache.reusedList.push([el, pseudo]);
-    const layout = relayout(el, cs, kept, defaults);
-    style = { get: (n) => layout.get(n) ?? kept.values.get(n) ?? defaults.get(n), map: null, entry: kept };
+    relayout(el, cs, entry, defaults);
   } else {
     styles.cache.read++;
-    const map = styleToMap(cs, ctx.customProps, false);
     const values = new Map<string, string>();
-    for (const [name, value] of map) if (!LAYOUT.has(name) && value !== defaults.get(name)) values.set(name, value);
-    layoutNames ??= standardNames!.html.filter((n) => LAYOUT.has(n));
-    const entry: StyleEntry = {
-      values,
-      defaults,
-      layout: new Map(layoutNames.map((n) => [n, map.get(n)!])),
-      hadGeometry: !pseudo && el.hasAttribute(GEOMETRY_ATTR),
-    };
+    for (const names of [nonLayoutNames!, ctx.customProps]) {
+      for (const name of names) {
+        const value = cs.getPropertyValue(name);
+        if (value !== (defaults.get(name) ?? '')) values.set(name, value);
+      }
+    }
+    const layout = new Map<string, string>();
+    for (const name of layoutNames!) layout.set(name, cs.getPropertyValue(name));
+    entry = { values, defaults, layout, hadGeometry: !pseudo && el.hasAttribute(GEOMETRY_ATTR) };
     styles.cache.set(el, pseudo, entry);
-    style = whole(map, entry);
   }
+  const { layout, values } = entry;
+  const style: ReadStyle = {
+    get: (n) => layout.get(n) ?? values.get(n) ?? defaults.get(n),
+    map: null,
+    defaults,
+    entry,
+  };
   if (!pseudo && style.get('container-type') !== 'normal') styles.cache.containers.push(el);
   return style;
 }
 
+const joinCss = (a: string, b: string) => (a && b ? `${a};${b}` : a || b);
+
 /**
- * The declarations for a style. A reused one keeps its declarations, and only
- * its layout values are diffed again: an element whose parent changed is
- * re-read itself, so what it inherits is unchanged.
+ * Serialized declarations for a style. A reused entry keeps both its
+ * non-layout CSS string and, when layout didn't change, its layout CSS string.
  */
-function declarationsFor(
+function styleCss(
   style: ReadStyle,
-  defaults: Map<string, string>,
   parent: Style | null,
-  adjust: (decls: Array<[string, string]>) => Array<[string, string]> = (d) => d,
-): Array<[string, string]> {
-  if (!style.map) return [...style.entry!.decls!, ...diffStyle(style, defaults, parent, layoutNames!)];
-  const decls = adjust(diffStyle(style, defaults, parent, style.map.keys()));
-  if (style.entry) style.entry.decls = decls.filter(([n]) => !LAYOUT.has(n));
-  return decls;
+  customProps: ReadonlySet<string>,
+  skipFill: boolean,
+  skipHeight: boolean,
+): string {
+  const { defaults, entry } = style;
+  const themed = () => style.get('appearance') !== defaults.get('appearance');
+  if (!entry) return diffPropsCss(style, defaults, parent, style.map!.keys(), themed(), skipFill, skipHeight);
+  if (entry.base === undefined) {
+    const names = customProps.size > 0 ? [...nonLayoutNames!, ...customProps] : nonLayoutNames!;
+    entry.base = diffPropsCss(style, defaults, parent, names, false, skipFill, false);
+  }
+  entry.css ??= diffPropsCss(entry.layout, defaults, null, layoutNames!, themed(), false, skipHeight);
+  return joinCss(entry.base, entry.css);
 }
 
-const LISTS = new Set(['ul', 'ol', 'menu', 'dir']);
+const LIST_TAGS = 'ul,ol,menu,dir';
+const LISTS = new Set(LIST_TAGS.split(','));
 
 // UA defaults differ per input type (a checkbox has margins, a text input does
 // not), and UA rules key on state and context too: a `:disabled` field turns
@@ -328,13 +365,13 @@ const LISTS = new Set(['ul', 'ol', 'menu', 'dir']);
 // left out, and the clone would take the UA's, so the default is read from an
 // element in the same state. Its `appearance` stays the UA's, so a changed one
 // is still written.
-function getDefaultStyle(src: Element, pseudo: string | null): Map<string, string> {
+function getDefaultStyle(src: Element, pseudo: string | null, cs?: CSSStyleDeclaration): Map<string, string> {
   const ns = src.namespaceURI ?? XHTML_NS;
   const tag = src.localName;
   const type = src instanceof HTMLInputElement ? src.type : '';
-  const appearance = pseudo ? '' : computedStyle(src).appearance;
-  const disabled = src.matches(':disabled');
-  const nested = ns === XHTML_NS && LISTS.has(tag) && !!src.parentElement?.closest('ul,ol,menu,dir');
+  const appearance = pseudo ? '' : (cs ?? computedStyle(src)).appearance;
+  const disabled = ('disabled' in src || tag.includes('-')) && src.matches(':disabled');
+  const nested = ns === XHTML_NS && LISTS.has(tag) && !!src.parentElement?.closest(LIST_TAGS);
   const key = `${ns}|${tag}[${type}]${pseudo ?? ''}${disabled ? ':' : ''}${nested ? '>' : ''}`;
   const read = (key: string, appearance = '') => {
     let style = defaultStyleCache.get(key);
@@ -363,22 +400,21 @@ function getDefaultStyle(src: Element, pseudo: string | null): Map<string, strin
   return themed;
 }
 
-function readAsDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as string);
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(blob);
-  });
-}
-
 function inlineUrl(url: string): Promise<string | null> {
   if (url.startsWith('data:')) return Promise.resolve(url);
   let pending = resourceCache.get(url);
   if (!pending) {
     pending = fetch(url, { mode: 'cors', credentials: 'same-origin' })
       .then((r) => (r.ok ? r.blob() : Promise.reject(new Error(`HTTP ${r.status}`))))
-      .then(readAsDataUrl)
+      .then(
+        (blob) =>
+          new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result as string);
+            reader.onerror = () => reject(reader.error);
+            reader.readAsDataURL(blob);
+          }),
+      )
       .catch(() => null);
     resourceCache.set(url, pending);
   }
@@ -403,11 +439,11 @@ async function inlineCssUrls(value: string, base: string): Promise<string> {
 interface CloneContext {
   isBoundary: ((el: Element) => boolean) | undefined;
   styles: SnapshotOptions['styles'];
-  rootStyle: Array<[string, string]> | undefined;
+  rootStyle: string | undefined;
   pending: Promise<void>[];
   customProps: ReadonlySet<string>;
   pseudoRules: string[];
-  families: Set<string>;
+  families: Set<string> | null;
   root: Element;
   sel: SelectionState;
   /** Markup drawn over the root (text-control carets and selections). */
@@ -416,13 +452,13 @@ interface CloneContext {
 
 const INHERITED_PREFIXES = ['font', 'text-', '-webkit-text-', 'list-style', 'fill', 'stroke', 'marker', 'white-space', 'word-', 'letter-', 'line-', 'hyphen', 'ruby', 'math-'];
 const INHERITED = new Set([
-  'color', 'direction', 'writing-mode', 'visibility', 'cursor', 'quotes', 'tab-size', 'overflow-wrap',
-  'caret-color', 'accent-color', 'color-scheme', 'border-collapse', 'border-spacing', 'caption-side',
-  'empty-cells', 'orphans', 'widows', 'paint-order', 'image-rendering', 'pointer-events', 'speak',
-  'dominant-baseline', 'text-anchor', 'shape-rendering', 'clip-rule', 'color-interpolation',
+  'color', 'direction', 'writing-mode', 'visibility', 'quotes', 'tab-size', 'overflow-wrap',
+  'accent-color', 'color-scheme', 'border-collapse', 'border-spacing', 'caption-side',
+  'empty-cells', 'orphans', 'widows', 'paint-order', 'image-rendering',
+  'dominant-baseline', 'shape-rendering', 'clip-rule', 'color-interpolation',
   'color-rendering', 'print-color-adjust', 'forced-color-adjust', '-webkit-locale', '-webkit-font-smoothing',
   '-moz-osx-font-smoothing', '-webkit-border-horizontal-spacing', '-webkit-border-vertical-spacing',
-  '-webkit-rtl-ordering', '-webkit-user-modify', '-webkit-text-security', '-webkit-highlight', 'hanging-punctuation',
+  '-webkit-rtl-ordering', '-webkit-highlight', 'hanging-punctuation',
 ]);
 // Prefix exceptions: text-decoration propagates rather than inherits.
 const NOT_INHERITED = /^text-(decoration|overflow|box)|^-webkit-text-decorations|^line-clamp/;
@@ -437,40 +473,40 @@ function isInherited(name: string): boolean {
 // everything else when it differs from the UA default. Never writing UA
 // defaults matters for form controls: an author-specified border/background
 // (even an identical one) disables their native appearance.
-function diffStyle(
+function diffPropsCss(
   cs: Style,
   defaults: Map<string, string>,
   parent: Style | null,
   names: Iterable<string>,
-): Array<[string, string]> {
-  const out: Array<[string, string]> = [];
-  const base = baselineStyle();
-  // UA padding depends on `appearance` (WebKit themes text fields), so a
-  // default computed with another appearance can't be trusted for padding.
-  const themed = cs.get('appearance') !== defaults.get('appearance');
+  themed: boolean,
+  skipFill: boolean,
+  skipHeight: boolean,
+): string {
+  const out: string[] = [];
+  const base = parent ? (baseline ??= getDefaultStyle(getSandboxDoc().createElement('div'), null)) : null;
+  const unit = layoutUnit ??= measureLayoutUnit();
   for (const name of names) {
+    if (skipFill && name === '-webkit-text-fill-color') continue;
+    if (skipHeight && (name === 'height' || name === 'block-size')) continue;
     const value = cs.get(name)!;
-    if (themed && name.startsWith('padding')) {
-      out.push([name, value]);
-      continue;
-    }
     // Inherited properties compare against the parent, unless the UA sheet
     // resets them for this tag (e.g. `font` on form controls): then the
     // clone will not inherit either, so compare against the UA default.
-    const uaResets = defaults !== base && defaults.get(name) !== base.get(name);
-    const ref = parent && isInherited(name) && !uaResets ? parent.get(name) : defaults.get(name);
-    if (value !== ref || ALWAYS_WRITE.has(name) || mustPairWidth(name, cs, defaults)) {
-      out.push([name, SIZE.test(name) ? snapToUnit(value, layoutUnit ??= measureLayoutUnit()) : value]);
+    const ref =
+      parent && inheritedNames!.has(name) && (defaults === base || defaults.get(name) === base!.get(name))
+        ? parent.get(name)
+        : defaults.get(name);
+    if ((themed && name.startsWith('padding')) || value !== ref || ALWAYS_WRITE.has(name) || mustPairWidth(name, cs, defaults)) {
+      out.push(`${name}:${SIZE_PROPS.has(name) ? snapToUnit(value, unit) : value}`);
     }
   }
-  return out;
+  return out.join(';');
 }
 
 // Computed sizes are rounded to six significant digits ("273.281px"), while
 // layout keeps a finer unit (1/64 px in Blink and WebKit, 1/60 in Gecko). Read
 // back, a shrink-to-fit width can lose a unit and wrap its last item in the
 // clone, so sizes are written in the engine's unit, measured once.
-const SIZE = /^(?:width|height|(?:inline|block)-size)$/;
 let layoutUnit: number | undefined;
 
 function measureLayoutUnit(): number {
@@ -489,91 +525,72 @@ export function snapToUnit(value: string, unit: number): string {
   return n === n ? `${Math.round(n / unit) * unit}px` : value;
 }
 
-function baselineStyle(): Map<string, string> {
-  return (baseline ??= getDefaultStyle(getSandboxDoc().createElement('div'), null));
-}
-
 // `min-width: auto` computes to `0px` outside flex/grid items (like the UA
 // default element), so a live `0px` can hide a needed override in context.
-const ALWAYS_WRITE = new Set(['min-width', 'min-height', 'min-inline-size', 'min-block-size']);
+const ALWAYS_WRITE = new Set([...SIZE_PROPS].map((s) => `min-${s}`));
 
 // A `none` style computes its width to 0, so a default's `0px` width hides the
 // specified `medium` initial value. When the element has a visible style but a
 // 0px width, the width must be written explicitly or the clone gets 3px.
 function mustPairWidth(name: string, cs: Style, defaults: Map<string, string>): boolean {
   if (!name.endsWith('-width')) return false;
-  const styleName = name.slice(0, -'width'.length) + 'style';
-  const style = cs.get(styleName);
-  return style !== undefined && style !== 'none' && style !== defaults.get(styleName);
+  const pair = name.slice(0, -5) + 'style';
+  const style = cs.get(pair);
+  return style !== undefined && style !== 'none' && style !== defaults.get(pair);
 }
 
-function collectFamilies(value: string | undefined, into: Set<string>): void {
-  if (!value) return;
-  for (const f of value.split(',')) into.add(f.trim().replace(/^['"]|['"]$/g, '').toLowerCase());
+const normFamily = (s: string) => s.trim().replace(/^['"]|['"]$/g, '').toLowerCase();
+
+function collectFamilies(value: string | undefined, into: Set<string> | null): void {
+  if (!into || !value) return;
+  for (const f of value.split(',')) into.add(normFamily(f));
 }
 
-const toCss = (list: Array<[string, string]>) => list.map(([n, v]) => `${n}:${v}`).join(';');
-
-function applyDeclarations(
-  decls: Array<[string, string]>,
-  ctx: CloneContext,
-  apply: (css: string) => void,
-): void {
-  if (!decls.some(([, v]) => v.includes('url('))) {
-    apply(toCss(decls));
+function applyCss(css: string, ctx: CloneContext, apply: (css: string) => void): void {
+  if (!css.includes('url(')) {
+    apply(css);
     return;
   }
-  ctx.pending.push(
-    Promise.all(
-      decls.map(
-        async ([n, v]): Promise<[string, string]> => [
-          n,
-          v.includes('url(') ? await inlineCssUrls(v, document.baseURI) : v,
-        ],
-      ),
-    ).then((resolved) => apply(toCss(resolved))),
-  );
+  ctx.pending.push(inlineCssUrls(css, document.baseURI).then(apply));
 }
+
+const PSEUDOS = ['::before', '::after', '::placeholder'] as const;
 
 function clonePseudo(
   src: Element,
   clone: Element,
-  hostStyle: Style,
+  hostStyle: ReadStyle,
   ctx: CloneContext,
 ): void {
-  for (const pseudo of ['::before', '::after', '::placeholder'] as const) {
-    const isPlaceholder = pseudo === '::placeholder';
-    if (isPlaceholder && !(src instanceof HTMLInputElement || src instanceof HTMLTextAreaElement)) continue;
+  const known = hostStyle.entry?.pseudos;
+  const textInput = isTextInput(src);
+  if (known === 0 && !textInput) return;
+  let mask = 0;
+  for (let i = 0; i < 3; i++) {
+    const pseudo = PSEUDOS[i]!;
+    const bit = 1 << i;
+    const isPlaceholder = i === 2;
+    if (isPlaceholder ? !textInput : known !== undefined && !(known & bit)) continue;
     const cs = computedStyle(src, pseudo);
-    const content = cs.getPropertyValue('content');
-    if (!isPlaceholder && (content === 'none' || content === 'normal' || content === '')) continue;
-    const style = readStyle(src, pseudo, ctx);
-    const decls = declarationsFor(style, getDefaultStyle(src, pseudo), hostStyle);
-    if (!isPlaceholder && !decls.some(([n]) => n === 'content')) decls.push(['content', content]);
+    const content = cs.content;
+    if (!isPlaceholder && !hasContent(content)) continue;
+    if (!isPlaceholder) mask |= bit;
+    const style = readStyle(src, pseudo, ctx, cs);
+    let css = styleCss(style, hostStyle, ctx.customProps, false, false);
+    if (!isPlaceholder && style.get('content') === style.defaults.get('content')) css = joinCss(css, `content:${content}`);
     collectFamilies(style.get('font-family'), ctx.families);
     const cls = `hic-p${++pseudoCounter}`;
     clone.classList.add(cls);
-    applyDeclarations(decls, ctx, (css) => ctx.pseudoRules.push(`.${cls}${pseudo}{${css}}`));
+    applyCss(css, ctx, (s) => ctx.pseudoRules.push(`.${cls}${pseudo}{${s}}`));
   }
+  if (known === undefined && hostStyle.entry) hostStyle.entry.pseudos = mask;
 }
 
-const ROOT_RESET: ReadonlyArray<[string, string]> = [
-  ['margin', '0'],
-  ['inset', 'auto'],
-  ['transform', 'none'],
-  ['translate', 'none'],
-  ['rotate', 'none'],
-  ['scale', 'none'],
+const ROOT_RESET =
+  'margin:0;inset:auto;transform:none;translate:none;rotate:none;scale:none;' +
   // Computed min/max sizes keep percentages, which would resolve against
   // the snapshot instead of the canvas. The pinned width/height suffice.
-  ['min-width', '0'],
-  ['max-width', 'none'],
-  ['min-height', '0'],
-  ['max-height', 'none'],
-];
-
-const isFormControl = (el: Element) =>
-  el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement;
+  'min-width:0;max-width:none;min-height:0;max-height:none';
 
 function copyFormState(src: Element, clone: Element): void {
   if (src instanceof HTMLInputElement) {
@@ -617,12 +634,13 @@ function cloneNode(
   const el = src as Element;
   if (el.localName === 'script' || el.localName === 'style' || el.localName === 'noscript') return null;
 
-  if (!isRoot && ctx.isBoundary?.(el) && computedStyle(el).display === 'inline') {
+  const boundary = !isRoot && ctx.isBoundary?.(el);
+  if (boundary && computedStyle(el).display === 'inline') {
     // Nested drawables have their own snapshots. An inline one can wrap and
     // ignores width and height, so clone its content invisibly to keep the
     // parent's line boxes exact.
     const isBoundary = ctx.isBoundary;
-    ctx.isBoundary = (e) => e !== el && isBoundary(e);
+    ctx.isBoundary = (e) => e !== el && isBoundary!(e);
     let box: Node | null;
     try {
       box = cloneNode(src, parentStyle, ctx, false);
@@ -639,25 +657,19 @@ function cloneNode(
 
   const style = readStyle(el, null, ctx);
   // currentcolor resolved; pinning it overrides WebKit's ::placeholder colour.
-  const unpinFill = (decls: Array<[string, string]>) =>
-    style.get('-webkit-text-fill-color') === style.get('color') ? decls.filter(([n]) => n !== '-webkit-text-fill-color') : decls;
-  if (!isRoot && ctx.isBoundary?.(el)) {
+  const skipFill = style.get('-webkit-text-fill-color') === style.get('color');
+  if (boundary) {
     // Nested drawables have their own snapshots. Keep the box so siblings lay
     // out the same, but paint nothing.
     const { width, height } = elementBoxSize(el);
-    const decls = declarationsFor(style, getDefaultStyle(el, null), parentStyle, unpinFill);
-    decls.push(
-      ['box-sizing', 'border-box'],
-      ['width', `${width}px`],
-      ['height', `${height}px`],
-      ['visibility', 'hidden'],
-      ['animation', 'none'],
-      ['transition', 'none'],
-    );
+    const base = styleCss(style, parentStyle, ctx.customProps, skipFill, false).replace(/url\([^)]*\)/g, 'none');
     const box = el.localName === 'canvas'
       ? document.createElement('span')
       : document.createElementNS(el.namespaceURI ?? XHTML_NS, el.localName);
-    box.setAttribute('style', decls.map(([n, v]) => `${n}:${v.replace(/url\([^)]*\)/g, 'none')}`).join(';'));
+    box.setAttribute(
+      'style',
+      joinCss(base, `box-sizing:border-box;width:${width}px;height:${height}px;visibility:hidden;animation:none;transition:none`),
+    );
     return box;
   }
 
@@ -674,15 +686,11 @@ function cloneNode(
   }
 
   collectFamilies(style.get('font-family'), ctx.families);
-  let decls = declarationsFor(style, getDefaultStyle(el, null), parentStyle, unpinFill);
-  if (el.localName === 'fieldset' || (el instanceof HTMLTableElement && el.caption)) {
-    // WebKit's computed fieldset height excludes the rendered legend; pinning
-    // it would clip the clone. A table's includes its caption in Blink and
-    // WebKit, while a specified height doesn't, so pinning it would spread the
-    // caption's height over the rows. Let both size from their content.
-    decls = decls.filter(([n]) => n !== 'height' && n !== 'block-size');
-  }
-  decls.push(['animation', 'none'], ['transition', 'none']);
+  // WebKit's computed fieldset height excludes the rendered legend; pinning it
+  // would clip the clone. A table's includes its caption in Blink and WebKit,
+  // while a specified height doesn't, so let both size from their content.
+  const skipHeight = el.localName === 'fieldset' || (el instanceof HTMLTableElement && !!el.caption);
+  let css = joinCss(styleCss(style, parentStyle, ctx.customProps, skipFill, skipHeight), 'animation:none;transition:none');
   const overflowX = style.get('overflow-x');
   const overflowY = style.get('overflow-y');
   if (overflowX === 'auto' || overflowX === 'scroll' || overflowY === 'auto' || overflowY === 'scroll') {
@@ -692,15 +700,17 @@ function cloneNode(
     const cs = computedStyle(el);
     const gutterX = he.offsetWidth - he.clientWidth - px(cs.borderLeftWidth) - px(cs.borderRightWidth);
     const gutterY = he.offsetHeight - he.clientHeight - px(cs.borderTopWidth) - px(cs.borderBottomWidth);
-    decls.push(['overflow', 'hidden']);
-    if (gutterX > 0 || gutterY > 0) decls.push(['scrollbar-gutter', 'stable']);
+    css += `;overflow:hidden${gutterX > 0 || gutterY > 0 ? ';scrollbar-gutter:stable' : ''}`;
   }
   if (el instanceof HTMLInputElement && el.scrollLeft !== 0) {
     // Inputs can't be scrolled in the snapshot; indent the text instead.
-    decls.push(['text-indent', `calc(${style.get('text-indent') ?? '0px'} - ${Math.abs(el.scrollLeft)}px)`]);
+    css += `;text-indent:calc(${style.get('text-indent') ?? '0px'} - ${Math.abs(el.scrollLeft)}px)`;
   }
-  if (isRoot) decls.push(...ROOT_RESET, ...(ctx.rootStyle ?? []));
-  applyDeclarations(decls, ctx, (css) => clone.setAttribute('style', css));
+  if (isRoot) {
+    css += `;${ROOT_RESET}`;
+    if (ctx.rootStyle) css += `;${ctx.rootStyle}`;
+  }
+  applyCss(css, ctx, (s) => clone.setAttribute('style', s));
   clonePseudo(el, clone, style, ctx);
 
   const inlineAttr = (url: string, attr: string) =>
@@ -717,7 +727,9 @@ function cloneNode(
   }
 
   let target: Element = clone;
-  if ((el.scrollTop !== 0 || el.scrollLeft !== 0) && !isFormControl(el)) {
+  const scrollable =
+    (overflowX !== 'visible' && overflowX !== 'clip') || (overflowY !== 'visible' && overflowY !== 'clip');
+  if (scrollable && (el.scrollTop !== 0 || el.scrollLeft !== 0) && !isTextInput(el) && !(el instanceof HTMLSelectElement)) {
     // The snapshot is static, so emulate the scroll offset by shifting content.
     target = document.createElementNS(XHTML_NS, 'div');
     target.setAttribute('style', `transform:translate(${-el.scrollLeft}px,${-el.scrollTop}px)`);
@@ -749,8 +761,7 @@ function conditionHolds(rule: CSSRule): boolean {
   return true;
 }
 
-function matchesWithin(root: Element, selectorText: string): boolean {
-  const base = selectorText.replace(OPAQUE_PSEUDO_RE, '');
+function matchesWithin(root: Element, base: string): boolean {
   try {
     return root.matches(base) || root.querySelector(base) !== null;
   } catch {
@@ -758,12 +769,10 @@ function matchesWithin(root: Element, selectorText: string): boolean {
   }
 }
 
-interface SheetScan {
-  fontFaces: Array<{ family: string; cssText: string; base: string }>;
-  pseudoRules: Array<{ cssText: string; base: string }>;
-  customProps: Set<string>;
-}
+/** [length, items: [rule, enclosing condition rules, family or base selector][]] */
+type CachedSheet = [number, Array<[CSSFontFaceRule | CSSStyleRule, CSSRule[], string]>];
 
+const sheetScanCache = new WeakMap<CSSStyleSheet, CachedSheet>();
 const VAR_RE = /var\(\s*(--[\w-]+)/g;
 
 /**
@@ -772,53 +781,48 @@ const VAR_RE = /var\(\s*(--[\w-]+)/g;
  * attributes survive cloning, so those rules still match in the snapshot as
  * long as they do not depend on ancestors outside `root`.
  */
-function scanSheets(root: Element): SheetScan {
-  const scan: SheetScan = { fontFaces: [], pseudoRules: [], customProps: new Set() };
+function scanSheets(root: Element): [Array<[string, string, string]>, Array<[string, string]>, Set<string>] {
+  const fontFaces: Array<[string, string, string]> = [];
+  const pseudoRules: Array<[string, string]> = [];
+  const customProps = new Set<string>();
   const doc = root.ownerDocument;
   const rootNode = root.getRootNode();
   const all = rootNode instanceof ShadowRoot ? [...styleSheetsOf(doc), ...styleSheetsOf(rootNode)] : styleSheetsOf(doc);
   for (const sheet of all) {
-    let cssRules: CSSRuleList;
-    try {
-      cssRules = sheet.cssRules;
-    } catch {
-      // A cross-origin stylesheet can't be read.
-      continue;
-    }
+    const cssRules = rulesOf(sheet);
+    if (!cssRules) continue;
     const base = sheet.href ?? doc.baseURI;
-    const walk = (list: CSSRuleList) => {
-      for (const rule of list) {
-        if (rule instanceof CSSFontFaceRule) {
-          const family = rule.style
-            .getPropertyValue('font-family')
-            .replace(/^['"]|['"]$/g, '')
-            .toLowerCase();
-          scan.fontFaces.push({ family, cssText: rule.cssText, base });
-        } else if (rule instanceof CSSStyleRule) {
-          OPAQUE_PSEUDO_RE.lastIndex = 0;
-          if (OPAQUE_PSEUDO_RE.test(rule.selectorText) && matchesWithin(root, rule.selectorText)) {
-            scan.pseudoRules.push({ cssText: rule.cssText, base });
-            for (const m of rule.cssText.matchAll(VAR_RE)) scan.customProps.add(m[1]!);
+    let cached = sheetScanCache.get(sheet);
+    if (!cached || cached[0] !== cssRules.length) {
+      const items: CachedSheet[1] = [];
+      const walk = (list: CSSRuleList, conds: CSSRule[]) => {
+        for (const rule of list) {
+          if (rule instanceof CSSFontFaceRule) {
+            items.push([rule, conds, normFamily(rule.style.getPropertyValue('font-family'))]);
+          } else if (rule instanceof CSSStyleRule) {
+            const sel = rule.selectorText;
+            const baseSel = sel.replace(OPAQUE_PSEUDO_RE, '');
+            if (baseSel !== sel) items.push([rule, conds, baseSel]);
+          } else if ('cssRules' in rule) {
+            walk((rule as CSSGroupingRule).cssRules, [...conds, rule]);
           }
-        } else if ('cssRules' in rule && conditionHolds(rule)) {
-          walk((rule as CSSGroupingRule).cssRules);
         }
+      };
+      walk(cssRules, []);
+      sheetScanCache.set(sheet, (cached = [cssRules.length, items]));
+    }
+    for (const [rule, conds, key] of cached[1]) {
+      if (!conds.every(conditionHolds)) continue;
+      if (rule instanceof CSSFontFaceRule) {
+        fontFaces.push([key, rule.cssText, base]);
+      } else if (matchesWithin(root, key)) {
+        const cssText = rule.cssText;
+        pseudoRules.push([cssText, base]);
+        for (const m of cssText.matchAll(VAR_RE)) customProps.add(m[1]!);
       }
-    };
-    walk(cssRules);
+    }
   }
-  return scan;
-}
-
-function sheetCss(scan: SheetScan, families: Set<string>): Promise<string[]> {
-  return Promise.all([
-    ...scan.fontFaces.filter((f) => families.has(f.family)).map((f) => inlineCssUrls(f.cssText, f.base)),
-    ...scan.pseudoRules.map((r) => inlineCssUrls(r.cssText, r.base)),
-  ]);
-}
-
-function escapeXmlText(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  return [fontFaces, pseudoRules, customProps];
 }
 
 export async function snapshot(el: Element, opts: SnapshotOptions): Promise<SnapshotResult> {
@@ -827,24 +831,27 @@ export async function snapshot(el: Element, opts: SnapshotOptions): Promise<Snap
   const height = Math.round(cssHeight * opts.scaleY);
   if (width <= 0 || height <= 0) return { bitmap: null, width: 0, height: 0, cssWidth, cssHeight };
 
-  const scan = scanSheets(el);
-  if (opts.styles) opts.styles.cache.customProps = scan.customProps;
+  const [fontFaces, pseudoRules, customProps] = scanSheets(el);
+  if (opts.styles) opts.styles.cache.customProps = customProps;
   const ctx: CloneContext = {
     isBoundary: opts.isBoundary,
     styles: opts.styles,
     rootStyle: opts.rootStyle,
     pending: [],
-    customProps: scan.customProps,
+    customProps,
     pseudoRules: [],
-    families: new Set(),
+    families: fontFaces.length > 0 ? new Set() : null,
     root: el,
     sel: readSelection(),
     overlays: [],
   };
   const clone = cloneNode(el, null, ctx, true) as Element;
-  const sheetRules = sheetCss(scan, ctx.families);
-  await Promise.all(ctx.pending);
-  const css = `${(await sheetRules).join('\n')}\n${ctx.pseudoRules.join('\n')}`;
+  const toInline = [
+    ...fontFaces.filter(([f]) => ctx.families!.has(f)).map(([, t, b]) => inlineCssUrls(t, b)),
+    ...pseudoRules.map(([t, b]) => inlineCssUrls(t, b)),
+  ];
+  if (ctx.pending.length > 0) await Promise.all(ctx.pending);
+  const css = `${toInline.length > 0 ? (await Promise.all(toInline)).join('\n') : ''}\n${ctx.pseudoRules.join('\n')}`;
 
   const body = new XMLSerializer().serializeToString(clone) + ctx.overlays.join('');
   const svgFor = (caret: string) =>
@@ -854,7 +861,7 @@ export async function snapshot(el: Element, opts: SnapshotOptions): Promise<Snap
     `<foreignObject x="0" y="0" width="${width}" height="${height}">` +
     `<div xmlns="${XHTML_NS}" style="width:${cssWidth}px;height:${cssHeight}px;${CARET_VAR}:${caret};` +
     `transform:scale(${width / cssWidth},${height / cssHeight});transform-origin:0 0">` +
-    `<style>${escapeXmlText(css)}</style>${body}</div></foreignObject></svg>`;
+    `<style>${css.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</style>${body}</div></foreignObject></svg>`;
   const render = async (svg: string) => toBitmap(await decodeSvg(svg, width, height), width, height);
   const caret = ctx.sel.caretColor;
   const svg = svgFor(caret ?? 'transparent');

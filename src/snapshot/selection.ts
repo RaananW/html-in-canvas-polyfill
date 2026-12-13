@@ -6,7 +6,7 @@
 // Carets use `var(--hic-caret)`, so one serialized tree renders both blink
 // phases by changing the variable on the wrapper.
 
-import { computedStyle, hiddenBox, isElement, offsetTo, px, XHTML_NS } from '../dom.js';
+import { computedStyle, hiddenBox, isElement, offsetTo, px, TEXT_LAYOUT_PROPS, XHTML_NS } from '../dom.js';
 
 /** The custom property carets are painted with. */
 export const CARET_VAR = '--hic-caret';
@@ -59,14 +59,19 @@ function caretColor(el: Element): string | null {
   return /^(transparent|rgba\(.*,\s*0\))$/.test(color) ? null : color;
 }
 
+function span(style?: string, text?: string): Element {
+  const el = document.createElementNS(XHTML_NS, 'span');
+  if (style) el.setAttribute('style', style);
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
 /** A zero-advance inline caret, as tall as the font's content area. */
 function caretSpan(parent: Element, state: SelectionState): Node | null {
   const color = caretColor(parent);
   if (!color) return null;
   state.caretColor = color;
-  const span = document.createElementNS(XHTML_NS, 'span');
-  span.setAttribute('style', `border-left:1px solid var(${CARET_VAR});margin-right:-1px`);
-  return span;
+  return span(`border-left:1px solid var(${CARET_VAR});margin-right:-1px`);
 }
 
 /** The `::selection` background of `el`, or the UA default. */
@@ -99,23 +104,14 @@ export function cloneText(text: Text, state: SelectionState): Node {
   const parent = text.parentElement;
   if (!parent || (start >= end && at < 0)) return text.cloneNode(false);
 
-  const wrap = document.createElementNS(XHTML_NS, 'span');
+  const wrap = span();
   const add = (from: number, to: number) => {
     if (to > from) wrap.appendChild(document.createTextNode(text.data.slice(from, to)));
   };
-  if (at >= 0) {
-    add(0, at);
-    const span = caretSpan(parent, state);
-    if (span) wrap.appendChild(span);
-    add(at, len);
-  } else {
-    add(0, start);
-    const hl = document.createElementNS(XHTML_NS, 'span');
-    hl.setAttribute('style', selectionStyle(parent));
-    hl.textContent = text.data.slice(start, end);
-    wrap.appendChild(hl);
-    add(end, len);
-  }
+  const mid = at >= 0 ? caretSpan(parent, state) : span(selectionStyle(parent), text.data.slice(start, end));
+  add(0, at >= 0 ? at : start);
+  if (mid) wrap.appendChild(mid);
+  add(at >= 0 ? at : end, len);
   return wrap;
 }
 
@@ -125,12 +121,7 @@ export function caretBefore(el: Element, index: number, state: SelectionState): 
 }
 
 // Text layout properties a mirror needs to place characters like the control.
-const MIRROR_PROPS = [
-  'direction', 'font-family', 'font-feature-settings', 'font-kerning', 'font-size', 'font-stretch', 'font-style',
-  'font-variant', 'font-variation-settings', 'font-weight', 'letter-spacing', 'line-height', 'overflow-wrap',
-  'tab-size', 'text-align', 'text-indent', 'text-rendering', 'text-transform', 'white-space', 'word-break',
-  'word-spacing',
-];
+const MIRROR_PROPS = [...TEXT_LAYOUT_PROPS, 'font-variation-settings', 'overflow-wrap', 'tab-size', 'text-rendering', 'word-break'];
 
 let mirrorRoot: ShadowRoot | null = null;
 

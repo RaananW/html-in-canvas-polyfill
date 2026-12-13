@@ -9,6 +9,18 @@ import { type Ctx2D, drawOptions, drawRecord, notSource, parseDrawArgs } from '.
 import { gpuFail } from './webgpu.js';
 
 
+/** Resolves the owning CanvasState for a drawable of `canvas`, throwing spec errors. */
+export function drawableState(canvas: HTMLCanvasElement, element: Element, allowUnadopted = false): CanvasState {
+  const state = nearestState(element);
+  // Content not yet moved into a host (same task as insertion) have no snapshot yet.
+  if (allowUnadopted && !state && canvas.contains(element)) throw invalidState('No cached paint record for element.');
+  if (!state || state.canvas !== canvas) {
+    throw invalidState('The element can only be drawn into its nearest ancestor <canvas>.');
+  }
+  if (!state.isDrawable(element)) throw invalidState('The element does not have the drawable attribute.');
+  return state;
+}
+
 /** Resolves the snapshot to draw, throwing the errors the spec requires. */
 export function recordFor(canvas: unknown, source: unknown): SnapshotRecord {
   // An OffscreenCanvas stands for the canvas it was transferred from.
@@ -17,13 +29,7 @@ export function recordFor(canvas: unknown, source: unknown): SnapshotRecord {
   if (!(canvas instanceof HTMLCanvasElement) || canvas.content !== 'drawable') {
     throw invalidState('DrawElementImage requires the canvas to have the content=drawable attribute.');
   }
-  const state = nearestState(source);
-  // Content not yet moved into a host (same task as insertion) have no snapshot yet.
-  if (!state && canvas.contains(source)) throw invalidState('No cached paint record for element.');
-  if (!state || state.canvas !== canvas) {
-    throw invalidState('The element can only be drawn into its nearest ancestor <canvas>.');
-  }
-  return committed(state, source);
+  return committed(drawableState(canvas, source, true), source);
 }
 
 /** The committed snapshot of `source`, a drawable of `state`. */
@@ -63,7 +69,7 @@ export function drawElementImage(this: Ctx2D, source: unknown, ...args: unknown[
 /** Points the drawn element's geometry at where this draw put it. */
 function updateDrawGeometry(ctx: Ctx2D, record: SnapshotRecord, numbers: number[]): void {
   const canvas = ctx.canvas;
-  const target = canvas instanceof HTMLCanvasElement ? canvas : placeholderOf(canvas);
+  const target = canvasOf(canvas);
   const state = target && getState(target);
   const element = record.element;
   if (!state || !element || nearestState(element) !== state || !state.isDrawable(element)) return;

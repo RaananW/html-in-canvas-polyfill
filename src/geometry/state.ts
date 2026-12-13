@@ -84,8 +84,8 @@ const LOCKABLE = ['transform-origin', 'transform', 'translate', 'rotate', 'scale
  */
 function lockedTransform(el: Element): LockedTransform {
   const style = (el as Partial<ElementCSSInlineStyle>).style;
-  if (!style || !LOCKABLE.some((name) => style.getPropertyPriority(name) === 'important')) return {};
-  const locked = (name: (typeof LOCKABLE)[number]) => style.getPropertyPriority(name) === 'important';
+  const locked = (name: (typeof LOCKABLE)[number]) => style?.getPropertyPriority(name) === 'important';
+  if (!LOCKABLE.some(locked)) return {};
   // The locked values win the cascade, so the computed style reads them.
   const cs = computedStyle(el);
   const { width, height } = elementBoxSize(el);
@@ -179,9 +179,9 @@ export class Geometry {
   }
 
   /** Declarations that restore authored values in snapshots of `el`. */
-  authoredStyle(el: Element): Array<[string, string]> | undefined {
+  authoredStyle(el: Element): string | undefined {
     const authored = this.#entries.get(el)?.authored;
-    return authored ? [['clip-path', authored.clipPath]] : undefined;
+    return authored ? `clip-path:${authored.clipPath}` : undefined;
   }
 
   flush(): void {

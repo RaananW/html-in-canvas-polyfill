@@ -1,7 +1,7 @@
 import { invalidState } from './dom.js';
 import type { SnapshotRecord } from './snapshot/record.js';
 
-const token = Symbol('ElementImage');
+const token = Symbol();
 const records = new WeakMap<ElementImage, SnapshotRecord | null>();
 
 /**
@@ -10,7 +10,7 @@ const records = new WeakMap<ElementImage, SnapshotRecord | null>();
  * (BroadcastChannel, IndexedDB, history.pushState, …). Clone only reads
  * enumerable string keys, so the property has to be one.
  */
-const NOT_CLONEABLE = Symbol('ElementImage');
+const NOT_CLONEABLE = Symbol();
 
 /** A reference to the snapshot of a `drawable` element at capture time. */
 export class ElementImage {

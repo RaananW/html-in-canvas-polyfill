@@ -19,28 +19,15 @@ export interface DrawGeometryInput {
  */
 export function drawMatrix(ctxTransform: DOMMatrixReadOnly, input: DrawGeometryInput): DOMMatrix | null {
   const { args, cssWidth, cssHeight, defaultWidth, defaultHeight } = input;
-  let sx = 0;
-  let sy = 0;
-  let sw = cssWidth;
-  let sh = cssHeight;
-  let dx: number;
-  let dy: number;
-  let dw = defaultWidth;
-  let dh = defaultHeight;
-  switch (args.length) {
-    case 2:
-      [dx = 0, dy = 0] = args;
-      break;
-    case 4:
-      [dx = 0, dy = 0, dw = 0, dh = 0] = args;
-      break;
-    case 6:
-      [sx = 0, sy = 0, sw = 0, sh = 0, dx = 0, dy = 0] = args;
-      dw = cssWidth > 0 ? (sw * defaultWidth) / cssWidth : 0;
-      dh = cssHeight > 0 ? (sh * defaultHeight) / cssHeight : 0;
-      break;
-    default:
-      [sx = 0, sy = 0, sw = 0, sh = 0, dx = 0, dy = 0, dw = 0, dh = 0] = args;
+  let sx = 0, sy = 0, sw = cssWidth, sh = cssHeight, dx: number, dy: number, dw: number, dh: number;
+  if (args.length < 6) {
+    [dx = 0, dy = 0, dw = defaultWidth, dh = defaultHeight] = args;
+  } else {
+    [
+      sx = 0, sy = 0, sw = 0, sh = 0, dx = 0, dy = 0,
+      dw = cssWidth > 0 ? (sw * defaultWidth) / cssWidth : 0,
+      dh = cssHeight > 0 ? (sh * defaultHeight) / cssHeight : 0,
+    ] = args;
   }
   const kx = dw / sw;
   const ky = dh / sh;
@@ -123,10 +110,11 @@ export function scaleMatrix(value: string | undefined): DOMMatrix {
 export function localTransform(cs: TransformStyle, width: number, height: number): DOMMatrix | null {
   if (none(cs.transform) && none(cs.translate) && none(cs.rotate) && none(cs.scale)) return null;
   const [originX, originY, originZ] = originOf(cs.transformOrigin, width, height);
-  let m = new DOMMatrix().translate(originX, originY, originZ);
-  m = m.multiply(translateMatrix(cs.translate, width, height));
-  m = m.multiply(rotateMatrix(cs.rotate));
-  m = m.multiply(scaleMatrix(cs.scale));
+  let m = new DOMMatrix()
+    .translate(originX, originY, originZ)
+    .multiply(translateMatrix(cs.translate, width, height))
+    .multiply(rotateMatrix(cs.rotate))
+    .multiply(scaleMatrix(cs.scale));
   if (!none(cs.transform)) m = m.multiply(new DOMMatrix(cs.transform));
   return m.translate(-originX, -originY, -originZ);
 }
@@ -162,10 +150,8 @@ export function overlayTransform(x: DOMMatrixReadOnly, locked: LockedTransform =
   const n = new DOMMatrix().translate(-ox, -oy, -oz).multiply(x).translate(ox, oy, oz);
   const free = 'translate:none!important;rotate:none!important;scale:none!important;';
   if (!locked.transform) {
-    const parts = new DOMMatrix()
-      .multiply(locked.translate ?? new DOMMatrix())
-      .multiply(locked.rotate ?? new DOMMatrix())
-      .multiply(locked.scale ?? new DOMMatrix());
+    let parts = new DOMMatrix();
+    for (const m of [locked.translate, locked.rotate, locked.scale]) if (m) parts = parts.multiply(m);
     const t = parts.isIdentity ? n : parts.inverse().multiply(n);
     return isFiniteMatrix(t) ? `transform:${cssMatrix(t)}!important;${free}` : null;
   }

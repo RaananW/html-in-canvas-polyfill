@@ -62,8 +62,11 @@ const BASE_LIMITATIONS = [
   'Sending element images to workers needs @underglass/html-in-canvas-polyfill/messaging on the page (./auto and the script-tag build include it) and /worker in the worker; geometry updates from a worker do not reach the main thread.',
 ];
 
+const makeStatus = (native: boolean, polyfilled = false, limitations: readonly string[] = []): PolyfillStatus =>
+  Object.freeze({ native, polyfilled, version: VERSION, limitations });
+
 let installed = false;
-let status: PolyfillStatus = Object.freeze({ native: false, polyfilled: false, version: VERSION, limitations: [] });
+let status: PolyfillStatus = makeStatus(false);
 
 /** True when the browser implements the current HTML-in-Canvas API. */
 export function hasNativeSupport(): boolean {
@@ -75,20 +78,17 @@ export function hasNativeSupport(): boolean {
   );
 }
 
-function publish(next: PolyfillStatus): PolyfillStatus {
-  status = next;
+function publish(native: boolean, polyfilled = false, limitations: readonly string[] = []): PolyfillStatus {
+  status = makeStatus(native, polyfilled, limitations);
   if (typeof window !== 'undefined') {
-    (window as unknown as Record<string, unknown>).HTMLInCanvasPolyfill = { ...next, install, uninstall, getStatus };
+    (window as unknown as Record<string, unknown>).HTMLInCanvasPolyfill = { ...status, install, uninstall, getStatus };
   }
   return status;
 }
 
 export function getStatus(): PolyfillStatus {
   if (status.polyfilled && snapshotsTaint() && !status.limitations.some((l) => l.includes('taint'))) {
-    status = Object.freeze({
-      ...status,
-      limitations: [...status.limitations, 'Drawing snapshots taints the canvas in this browser.'],
-    });
+    status = makeStatus(status.native, true, [...status.limitations, 'Drawing snapshots taints the canvas in this browser.']);
   }
   return status;
 }
@@ -97,12 +97,12 @@ export function getStatus(): PolyfillStatus {
 export function install(options: InstallOptions = {}): PolyfillStatus {
   if (installed) return getStatus();
   const native = hasNativeSupport();
-  if (native && !options.force) return publish(Object.freeze({ native, polyfilled: false, version: VERSION, limitations: [] }));
+  if (native && !options.force) return publish(native);
   installed = true;
   snapshotSettings.incremental = options.incremental ?? true;
   patch();
   start();
-  return publish(Object.freeze({ native, polyfilled: true, version: VERSION, limitations: BASE_LIMITATIONS }));
+  return publish(native, true, BASE_LIMITATIONS);
 }
 
 /** Removes the polyfill, moving canvas content back into each canvas. */
@@ -111,5 +111,5 @@ export function uninstall(): void {
   installed = false;
   stop();
   unpatch();
-  publish(Object.freeze({ native: hasNativeSupport(), polyfilled: false, version: VERSION, limitations: [] }));
+  publish(hasNativeSupport());
 }

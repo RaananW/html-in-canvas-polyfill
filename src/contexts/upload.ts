@@ -39,10 +39,11 @@ export function uploadRegion(
   const y = num(sy) ?? 0;
   const w = num(sw) ?? record.cssWidth - x;
   const h = num(sh) ?? record.cssHeight - y;
-  const kx = record.cssWidth > 0 ? record.width / record.cssWidth : 0;
-  const ky = record.cssHeight > 0 ? record.height / record.cssHeight : 0;
-  const gx = record.cssWidth > 0 ? record.defaultWidth / record.cssWidth : 0;
-  const gy = record.cssHeight > 0 ? record.defaultHeight / record.cssHeight : 0;
+  const ratio = (n: number, d: number) => (d > 0 ? n / d : 0);
+  const kx = ratio(record.width, record.cssWidth);
+  const ky = ratio(record.height, record.cssHeight);
+  const gx = ratio(record.defaultWidth, record.cssWidth);
+  const gy = ratio(record.defaultHeight, record.cssHeight);
   return {
     x: x * kx,
     y: y * ky,

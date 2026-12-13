@@ -230,6 +230,19 @@ const SCENARIOS: Record<string, Scenario> = {
     before: [WHITE],
     expected: [BLUE],
   },
+  'a pseudo-element added by a rule edited in place, then another change': {
+    // Cached elements remember they had no ::before/::after; an in-place CSSOM
+    // edit that activates ::before must still be caught by the idle re-check.
+    html: canvas(`<div id="layer" drawable style="display:flex"><style id="s">.x::before { content: none; display: block; width: 20px; height: 20px; background: blue }</style>${box('a', 'background:white').replace('<div', '<div class="x"')}${box('b', 'background:white')}</div>`),
+    change: () => {
+      const sheet = (document.getElementById('s') as HTMLStyleElement).sheet!;
+      (sheet.cssRules[0] as CSSStyleRule).style.content = '""';
+      document.getElementById('b')!.setAttribute('data-n', '1');
+    },
+    points: [[10, 10]],
+    before: [WHITE],
+    expected: [BLUE],
+  },
 };
 
 for (const incremental of [true, false]) {

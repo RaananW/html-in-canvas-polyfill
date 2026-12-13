@@ -1,4 +1,4 @@
-import { composedParent, computedStyle, HOST_ATTR, isElement, px, reverseTreeOrder } from '../dom.js';
+import { composedParent, computedStyle, HOST_ATTR, isElement, px, reverseTreeOrder, TEXT_LAYOUT_PROPS } from '../dom.js';
 import { Geometry } from '../geometry/state.js';
 import { CanvasPaintEvent } from '../paint/event.js';
 import { SnapshotRecord } from '../snapshot/record.js';
@@ -13,28 +13,26 @@ const hostStates = new WeakMap<Element, CanvasState>();
 
 /** Inherited properties copied from the canvas so the host behaves as if the content were still inside it. */
 const INHERITED_FROM_CANVAS = [
-  'color', 'font-family', 'font-size', 'font-style', 'font-weight', 'font-stretch', 'font-variant',
-  'font-feature-settings', 'font-kerning', 'line-height', 'letter-spacing', 'word-spacing',
-  'text-align', 'text-indent', 'text-transform', 'text-shadow', 'white-space', 'direction',
-  'writing-mode', 'visibility', 'cursor', 'color-scheme', 'accent-color', 'caret-color',
+  ...TEXT_LAYOUT_PROPS,
+  'color', 'text-shadow', 'writing-mode', 'visibility', 'cursor', 'color-scheme', 'accent-color', 'caret-color',
   '-webkit-font-smoothing',
 ];
 
 /** Static layout styles keeping the invisible host aligned over the canvas content box. */
-const HOST_STATIC: ReadonlyArray<[string, string]> = [
-  ['box-sizing', 'content-box'],
-  ['margin', '0px'],
-  ['padding', '0px'],
-  ['border', 'none'],
+const HOST_STATIC: Readonly<Record<string, string>> = {
+  'box-sizing': 'content-box',
+  margin: '0px',
+  padding: '0px',
+  border: 'none',
   // Invisible but still hit-tested. `filter`, not `opacity: 0`: natively the
   // children are visible to `checkVisibility({ opacityProperty: true })`,
   // and an `opacity: 0` ancestor would make every one of them report hidden.
-  ['filter', 'opacity(0)'],
-  ['pointer-events', 'none'],
-  ['overflow', 'clip'],
-  ['display', 'block'],
-  ['transform', 'none'],
-];
+  filter: 'opacity(0)',
+  'pointer-events': 'none',
+  overflow: 'clip',
+  display: 'block',
+  transform: 'none',
+};
 
 /** Native caret blink half-period. */
 const CARET_BLINK_MS = 500;
@@ -86,16 +84,14 @@ export class CanvasState {
   readonly #hostStyleBackup: string | null;
   /** Committed snapshots: the ones drawElementImage uses. */
   readonly snapshots = new Map<Element, SnapshotRecord>();
-  /** Finished snapshots waiting for the next paint event. */
-  readonly #ready = new Map<Element, SnapshotRecord>();
+  /** Finished snapshots waiting for the next paint event, with the batch tick they started in. */
+  readonly #ready = new Map<Element, [SnapshotRecord, number]>();
   readonly #dirty = new Set<Element>();
-  readonly #inFlight = new Set<Element>();
   /**
-   * The tick each capture started in. Captures started together are painted
-   * together, like native's single paint per frame.
+   * Captures in flight, mapped to the tick they started in. Captures started
+   * together are painted together, like native's single paint per frame.
    */
-  readonly #inFlightBatch = new Map<Element, number>();
-  readonly #readyBatch = new Map<Element, number>();
+  readonly #inFlight = new Map<Element, number>();
   #ticks = 0;
   readonly #redo = new Set<Element>();
   readonly #animating = new Set<Element>();
@@ -114,8 +110,8 @@ export class CanvasState {
   #cancelRecheck: (() => void) | null = null;
   /** Per drawable, the query containers it and its ancestors had at its last snapshot. */
   readonly #queryContainers = new WeakMap<Element, Element[]>();
-  /** Main-thread milliseconds the last capture of each drawable took, and when it ended. */
-  readonly #captureCost = new Map<Element, { ms: number; ended: number }>();
+  /** Main-thread timestamp before which an animating drawable skips its next capture. */
+  readonly #nextCapture = new Map<Element, number>();
   readonly #observed = new Set<Element>();
   #allDirty = true;
   #paintRequested = false;
@@ -128,8 +124,8 @@ export class CanvasState {
   readonly #blinked = new Set<Element>();
   /** Per-drawable collections cleared when a drawable is removed or the host is destroyed. */
   readonly #stores: ReadonlyArray<{ delete(el: Element): unknown; clear(): void }> = [
-    this.#observed, this.snapshots, this.#ready, this.#readyBatch, this.#animating,
-    this.#captureCost, this.#styleChanges, this.#recheck, this.#dirty, this.#redo,
+    this.#observed, this.snapshots, this.#ready, this.#animating,
+    this.#nextCapture, this.#styleChanges, this.#recheck, this.#dirty, this.#redo,
     this.#hoverChecks, this.#selected, this.#blinked,
   ];
   #blinkTimer: ReturnType<typeof setInterval> | undefined;
@@ -168,53 +164,50 @@ export class CanvasState {
     // Observation always reports an initial size; only real changes matter.
     const sizes = new WeakMap<Element, string>();
     this.#resizeObserver = new ResizeObserver((entries) => {
+      let changed = false;
       for (const entry of entries) {
         const box = entry.borderBoxSize?.[0];
         const size = box ? `${box.inlineSize}x${box.blockSize}` : `${entry.contentRect.width}x${entry.contentRect.height}`;
         const previous = sizes.get(entry.target);
         sizes.set(entry.target, size);
         if (previous === undefined || previous === size) continue;
+        changed = true;
         if (entry.target === this.canvas) this.#invalidateAll();
         else this.#markWithAncestors(entry.target);
       }
-      this.#callbacks.schedule();
+      if (changed) this.#callbacks.schedule();
     });
     this.#resizeObserver.observe(canvas);
 
     const opts = { capture: true, signal: this.#abort.signal };
-    const on = (types: string[], fn: EventListener) => {
-      for (const type of types) this.host.addEventListener(type, fn, opts);
-    };
-    const markTarget = (e: Event) => {
-      if (isElement(e.target)) this.markNode(e.target);
-    };
-    // An animation's target has new styles when it starts, and again when it
-    // ends (getAnimations no longer lists it then).
-    const animationStart = (e: Event) => {
-      if (!isElement(e.target)) return;
-      const d = this.#drawableFor(e.target);
-      if (d) this.#animating.add(d);
-      this.markStyle(e.target);
-      this.#callbacks.schedule();
-    };
-    const animationEnd = (e: Event) => {
-      if (!isElement(e.target)) return;
-      this.markNode(e.target);
-      this.markStyle(e.target);
+    const on = (types: string[], fn: (el: Element) => void) => {
+      const listener: EventListener = (e) => {
+        if (isElement(e.target)) fn(e.target);
+      };
+      for (const type of types) this.host.addEventListener(type, listener, opts);
     };
     // :hover, :active and :focus-within also match the target's ancestors,
     // which may be enclosing drawables.
-    const markInto = (into: Set<Element>): EventListener => (e) => {
-      if (!isElement(e.target)) return;
-      this.#markWithAncestors(e.target, into);
+    const markInto = (into: Set<Element>) => (el: Element) => {
+      this.#markWithAncestors(el, into);
       this.#callbacks.schedule();
     };
-    on(['input', 'change', 'scroll', 'load', 'error', 'toggle'], markTarget);
+    on(['input', 'change', 'scroll', 'load', 'error', 'toggle'], (el) => this.markNode(el));
     on(['focusin', 'focusout', 'pointerdown', 'pointerup', 'pointercancel'], markInto(this.#dirty));
     // Most pointer moves change no :hover match; those are checked on the next tick.
     on(['pointerover', 'pointerout'], markInto(this.#hoverChecks));
-    on(['animationstart', 'transitionrun'], animationStart);
-    on(['animationend', 'transitionend', 'animationcancel', 'transitioncancel'], animationEnd);
+    // An animation's target has new styles when it starts, and again when it
+    // ends (getAnimations no longer lists it then).
+    on(['animationstart', 'transitionrun'], (el) => {
+      const d = this.#drawableFor(el);
+      if (d) this.#animating.add(d);
+      this.markStyle(el);
+      this.#callbacks.schedule();
+    });
+    on(['animationend', 'transitionend', 'animationcancel', 'transitioncancel'], (el) => {
+      this.markNode(el);
+      this.markStyle(el);
+    });
     canvas.ownerDocument.addEventListener('selectionchange', () => this.#selectionChanged(), opts);
 
     this.#layoutHost();
@@ -253,8 +246,8 @@ export class CanvasState {
   }
 
   /** The nearest drawable at or above `node` within this host, or null. */
-  #drawableFor(node: Node): Element | null {
-    for (let n: Node | null = node; n && n !== this.host; n = composedParent(n)) {
+  #drawableFor(node: Node | null): Element | null {
+    for (let n = node; n && n !== this.host; n = composedParent(n)) {
       if (isElement(n) && this.isDrawable(n)) return n;
     }
     return null;
@@ -286,9 +279,7 @@ export class CanvasState {
   }
 
   #markWithAncestors(el: Element, into = this.#dirty): void {
-    for (let n: Node | null = el; n && n !== this.host; n = composedParent(n)) {
-      if (isElement(n) && this.isDrawable(n)) into.add(n);
-    }
+    for (let d = this.#drawableFor(el); d; d = this.#drawableFor(composedParent(d))) into.add(d);
   }
 
   /** Redraws the drawables a selection or caret left and the ones it entered. */
@@ -413,7 +404,7 @@ export class CanvasState {
     set('position', position);
     set('width', `${width}px`);
     set('height', `${height}px`);
-    for (const [k, v] of HOST_STATIC) set(k, v);
+    for (const k in HOST_STATIC) set(k, HOST_STATIC[k]!);
     // Stay above the canvas so drawn elements with geometry receive hits.
     set('z-index', cs.position !== 'static' && cs.zIndex !== 'auto' ? cs.zIndex : 'auto');
     // `inherit` keeps values such as a unitless line-height, which computed
@@ -439,8 +430,11 @@ export class CanvasState {
 
     // Move the host by the difference between where it is and where the
     // canvas content box is. This works for any offset parent.
-    set('left', `${this.#hostLeft}px`);
-    set('top', `${this.#hostTop}px`);
+    const setPos = () => {
+      set('left', `${this.#hostLeft}px`);
+      set('top', `${this.#hostTop}px`);
+    };
+    setPos();
     const cr = canvas.getBoundingClientRect();
     const hr = this.host.getBoundingClientRect();
     const dx = cr.left + this.contentLeft - hr.left;
@@ -448,8 +442,7 @@ export class CanvasState {
     if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
       this.#hostLeft += dx;
       this.#hostTop += dy;
-      set('left', `${this.#hostLeft}px`);
-      set('top', `${this.#hostTop}px`);
+      setPos();
     }
   }
 
@@ -462,7 +455,7 @@ export class CanvasState {
         const snap = this.snapshots.get(el);
         if (snap?.caretOff) caretRemoved = true;
         snap?.release();
-        this.#ready.get(el)?.release();
+        this.#ready.get(el)?.[0].release();
         for (const c of this.#stores) c.delete(el);
         this.geometry.clear(el);
       }
@@ -503,9 +496,7 @@ export class CanvasState {
         this.#dirty.add(el);
         continue;
       }
-      if (this.#dirty.has(el) || this.#inFlight.has(el)) continue;
-      const last = this.#captureCost.get(el);
-      if (last && now < last.ended + last.ms * ANIMATION_CAPTURE_SPACING) continue;
+      if (this.#dirty.has(el) || this.#inFlight.has(el) || now < (this.#nextCapture.get(el) ?? 0)) continue;
       this.#dirty.add(el);
     }
     for (const el of this.#dirty) {
@@ -515,19 +506,20 @@ export class CanvasState {
     }
     this.#dirty.clear();
 
-    // Like native, every drawable has a paint record by the time paint fires.
-    const firstCapture = [...this.#inFlight].some((el) => !this.snapshots.has(el) && !this.#ready.has(el));
-    // A snapshot waits for the others that started in the same tick.
-    const running = new Set(this.#inFlightBatch.values());
-    const held = [...this.#readyBatch.values()].some((batch) => running.has(batch));
-    if ((this.#ready.size > 0 || this.#blinked.size > 0 || this.#paintRequested) && !firstCapture && !held) this.#dispatchPaint();
+    if (this.#ready.size > 0 || this.#blinked.size > 0 || this.#paintRequested) {
+      // Like native, every drawable has a paint record by the time paint fires.
+      const firstCapture = [...this.#inFlight.keys()].some((el) => !this.snapshots.has(el) && !this.#ready.has(el));
+      // A snapshot waits for the others that started in the same tick.
+      const running = new Set(this.#inFlight.values());
+      const held = [...this.#ready.values()].some(([, batch]) => running.has(batch));
+      if (!firstCapture && !held) this.#dispatchPaint();
+    }
     return this.#inFlight.size > 0 || this.#dirty.size > 0 || this.#animating.size > 0;
   }
 
   #capture(el: Element): void {
-    this.#inFlight.add(el);
     const batch = this.#ticks;
-    this.#inFlightBatch.set(el, batch);
+    this.#inFlight.set(el, batch);
     const styles = this.#styleCache ? { cache: this.#styleCache, fresh: this.#freshStyles(el) } : undefined;
     const scaleX = this.#scaleX;
     const scaleY = this.#scaleY;
@@ -542,8 +534,10 @@ export class CanvasState {
       styles,
     });
     const ms = performance.now() - started;
-    if (styles && pageRules(el.ownerDocument)?.containers) this.#recordContainers(el);
-    if (styles) this.#scheduleRecheck(el, this.#styleCache!.reusedList);
+    if (styles) {
+      if (pageRules(el.ownerDocument)?.containers) this.#recordContainers(el);
+      this.#scheduleRecheck(el, this.#styleCache!.reusedList);
+    }
     // Visible in DevTools' performance panel, and read by scripts/bench.mjs.
     // Browsers without the options form (Safari before 14.1) throw.
     try {
@@ -560,16 +554,14 @@ export class CanvasState {
             result.caretOff?.close();
             return;
           }
-          this.#ready.get(el)?.release();
-          this.#ready.set(el, new SnapshotRecord(result, scaleX, scaleY, el));
-          this.#readyBatch.set(el, batch);
+          this.#ready.get(el)?.[0].release();
+          this.#ready.set(el, [new SnapshotRecord(result, scaleX, scaleY, el), batch]);
         },
         (error: unknown) => this.#callbacks.onError(error),
       )
       .finally(() => {
-        if (this.#observed.has(el)) this.#captureCost.set(el, { ms, ended: performance.now() });
+        if (this.#observed.has(el)) this.#nextCapture.set(el, performance.now() + ms * ANIMATION_CAPTURE_SPACING);
         this.#inFlight.delete(el);
-        this.#inFlightBatch.delete(el);
         if (this.#redo.delete(el)) this.#dirty.add(el);
         this.#callbacks.schedule();
       });
@@ -597,7 +589,7 @@ export class CanvasState {
     cache.reusedList = [];
     const all = () => true;
     if (!last || !rules || changes === 'all' || last.key !== rules.key || last.viewport !== viewport) return all;
-    if (rules.containers && (last.containers === undefined || last.containers !== containers)) return all;
+    if (rules.containers && last.containers !== containers) return all;
     const matched = changedMatches(last.signature, signature);
     if (!matched) return all;
     const roots = new Set(changes);
@@ -632,14 +624,11 @@ export class CanvasState {
     if (reused.length === 0) this.#recheck.delete(el);
     else this.#recheck.set(el, [...reused]);
     if (this.#recheck.size === 0 || this.#cancelRecheck) return;
-    const { requestIdleCallback: ric, cancelIdleCallback: cic } = globalThis as {
-      requestIdleCallback?: (fn: () => void, opts: { timeout: number }) => number;
-      cancelIdleCallback?: (id: number) => void;
-    };
+    const ric = globalThis.requestIdleCallback as typeof requestIdleCallback | undefined;
     const later = (fn: () => void) => {
       if (ric) {
         const id = ric(fn, { timeout: 1000 });
-        this.#cancelRecheck = () => cic?.(id);
+        this.#cancelRecheck = () => cancelIdleCallback(id);
       } else {
         const id = setTimeout(fn, 50);
         this.#cancelRecheck = () => clearTimeout(id);
@@ -683,16 +672,17 @@ export class CanvasState {
   }
 
   #dispatchPaint(): void {
-    const caretChanged = [...this.#ready].some(([el, r]) => r.caretOff || this.snapshots.get(el)?.caretOff);
-    for (const [el, record] of this.#ready) {
-      this.snapshots.get(el)?.release();
+    let caretChanged = false;
+    for (const [el, [record]] of this.#ready) {
+      const prev = this.snapshots.get(el);
+      if (record.caretOff || prev?.caretOff) caretChanged = true;
+      prev?.release();
       this.snapshots.set(el, record);
     }
     // A new caret starts visible, like native after typing or moving it.
     if (caretChanged) this.#restartBlink();
     const changedElements = reverseTreeOrder(new Set([...this.#ready.keys(), ...this.#blinked]));
     this.#ready.clear();
-    this.#readyBatch.clear();
     this.#blinked.clear();
     this.#paintRequested = false;
     this.canvas.dispatchEvent(new CanvasPaintEvent('paint', { changedElements }));
@@ -706,7 +696,7 @@ export class CanvasState {
     this.#cancelRecheck = null;
     this.#abort.abort();
     for (const record of this.snapshots.values()) record.release();
-    for (const record of this.#ready.values()) record.release();
+    for (const [record] of this.#ready.values()) record.release();
     for (const c of this.#stores) c.clear();
     hostStates.delete(this.host);
     if (this.mode === 'auto') {

@@ -1,6 +1,13 @@
 export const HOST_ATTR = 'data-hic-host';
 export const XHTML_NS = 'http://www.w3.org/1999/xhtml';
 
+/** Inherited typography and text-layout properties shared by the host and text-control mirror. */
+export const TEXT_LAYOUT_PROPS = [
+  'direction', 'font-family', 'font-feature-settings', 'font-kerning', 'font-size', 'font-stretch', 'font-style',
+  'font-variant', 'font-weight', 'letter-spacing', 'line-height', 'text-align', 'text-indent', 'text-transform',
+  'white-space', 'word-spacing',
+];
+
 /** The unpatched `getComputedStyle`: the polyfill reads its own geometry rules. */
 export const computedStyle: typeof getComputedStyle = globalThis.getComputedStyle?.bind(globalThis);
 
@@ -39,6 +46,15 @@ export function styleSheetsOf(root: Document | ShadowRoot): CSSStyleSheet[] {
   return [...root.styleSheets, ...(root.adoptedStyleSheets ?? [])].filter(
     (s) => !(isElement(s.ownerNode) && s.ownerNode.hasAttribute('data-hic-style')),
   );
+}
+
+/** Rules of a stylesheet, or null when cross-origin restrictions block reading it. */
+export function rulesOf(sheet: CSSStyleSheet): CSSRuleList | null {
+  try {
+    return sheet.cssRules;
+  } catch {
+    return null;
+  }
 }
 
 /** Accumulated offsetLeft/offsetTop up the offsetParent chain, stopping at `stop` (null = page). */
