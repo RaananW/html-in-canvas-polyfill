@@ -8,15 +8,19 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
@@ -24,6 +28,41 @@ jobs:
       - run: pnpm test
       - run: pnpm build
       - run: pnpm size
+      - name: Smoke-test packed tarball in Node (SSR)
+        run: |
+          set -euo pipefail
+          WORK_DIR=$(mktemp -d)
+          trap 'rm -rf "$WORK_DIR"' EXIT
+          pnpm pack --pack-destination "$WORK_DIR"
+          TGZ=$(ls "$WORK_DIR"/*.tgz)
+          mkdir -p "$WORK_DIR/app"
+          (cd "$WORK_DIR/app" && npm init -y >/dev/null && npm install --no-audit --no-fund "$TGZ")
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import fs from "node:fs";
+            import path from "node:path";
+
+            const rootPkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const pkgDir = path.join(process.argv[1], "node_modules", rootPkg.name);
+            const installedPkg = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8"));
+            assert.equal(installedPkg.version, rootPkg.version);
+
+            for (const [subpath, target] of Object.entries(installedPkg.exports)) {
+              const files = typeof target === "string" ? [target] : Object.values(target);
+              for (const rel of files) {
+                assert.ok(fs.existsSync(path.join(pkgDir, rel)), `Missing exported file for ${subpath}: ${rel}`);
+              }
+            }
+
+            const main = await import(path.join(pkgDir, "dist/index.js"));
+            assert.equal(main.VERSION, rootPkg.version);
+            assert.equal(typeof main.install, "function");
+            assert.equal(typeof main.uninstall, "function");
+            assert.equal(typeof main.hasNativeSupport, "function");
+            assert.equal(typeof main.getStatus, "function");
+            await import(path.join(pkgDir, "dist/messaging.js"));
+            console.log(`Tarball smoke test passed for ${rootPkg.name}@${rootPkg.version}`);
+          ' "$WORK_DIR/app"
 
   browser:
     needs: check
@@ -34,11 +73,11 @@ jobs:
         # "native" is Chromium with the CanvasDrawElement flag: the conformance oracle.
         project: [chromium, webkit, firefox, native]
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       # Every project needs Chromium: the WICG demo tests use native Chromium as their reference.
@@ -46,7 +85,7 @@ jobs:
       - run: pnpm build
       - run: pnpm exec playwright test --project=${{ matrix.project }}
       - if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: playwright-${{ matrix.project }}
           path: |
