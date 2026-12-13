@@ -4,6 +4,55 @@ All notable changes to `@underglass/html-in-canvas-polyfill`. The polyfill
 does nothing in browsers with native HTML-in-Canvas support, so these changes
 only affect browsers without it.
 
+## 1.0.0 (2026-12-13)
+
+First stable release, tested across Chromium, WebKit (macOS and Linux),
+Firefox, and native Chromium.
+
+### Fixed
+
+- **SVG drawables:** measure SVG elements via `getBoundingClientRect()` when
+  `offsetWidth`/`offsetHeight` are absent, inline `<image href>` and
+  `xlink:href` URLs, and preserve SVG namespace/attributes during cloning.
+- **Shadow roots and adopted stylesheets:** scan `adoptedStyleSheets` in
+  documents and shadow roots for fonts, opaque pseudo-elements, and state
+  selectors; invalidate cached authored `getComputedStyle()` reads on
+  shadow-root mutations within the same task.
+- **Lifecycle and cleanup:** clear removed `lang`/`dir` attributes on the
+  host, remove the `parentElement` shim when an auto-mode child leaves the
+  host, stop the caret blink timer when a focused drawable is removed, reset
+  selection/resource/scratch caches on `uninstall()`, and drop stale geometry
+  entries from the incremental style cache when geometry is cleared.
+- **Upload scaling precision:** map full-dimension source rectangles in
+  `uploadRegion()` directly to full bitmap dimensions to avoid fractional
+  rounding drift.
+- **Types:** declare `onelementgeometryupdate` on `HTMLCanvasElement`.
+
+### Performance
+
+- **Snapshot serializer and bitmap encoding:** precomputed property-name
+  lists, cached serialized base/diff CSS strings, bitmask-tracked
+  pseudo-elements (re-checked in idle time), per-sheet scan caching, guarded
+  scroll reads, and minimal SVG data-URI escaping.
+- **Frame scheduling, hover, and caret blinking:** deferred `caretOff`
+  bitmap decoding until the first 500 ms blink tick, skipped host layout and
+  geometry invalidation on no-op `:hover` ticks with shared `pageRules` and
+  cached signatures, applied static host styles once on construction, and
+  scoped non-drawable DOM mutations so unrelated sibling drawables are not
+  re-snapshotted.
+- **Memory, GPU uploads, and geometry:** pooled a shared 2D scratch canvas
+  across upload rasterization and SVG bitmap rendering, bounded
+  `resourceCache` (128 entries) and evicted failed fetches, added 2D fast
+  paths to matrix checks, switched to `DOMMatrix.*Self` mutations, and
+  replaced `O(N²)` hit-test z-index lookups in `Geometry.flush()` with an
+  `O(1)` `Map`.
+- **Results** in Chromium (`node scripts/bench.mjs --runs 3`), against 0.5.0:
+  - typing into a 40-field form: snapshot time 236 → 115 ms (-51%, 0 long tasks);
+  - one row of a 1,000-row list changing: 539 → 214 ms (-60%, max 64 → 24 ms);
+  - hovering and clicking a 300-button grid: 1,058 → 374 ms (-65%, max 19 → 5 ms);
+  - a transition in a large layer: 12.3 → 4.6 ms/snapshot (-63%).
+- The main entry is 22.24 KB min+gzip (23.25 KB with messaging in `/auto`).
+
 ## 0.5.0 (2026-11-09)
 
 ### Breaking

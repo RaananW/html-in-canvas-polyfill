@@ -98,6 +98,7 @@ declare global {
     /** @deprecated Use `content = 'drawable'`. */
     layoutSubtree: boolean;
     onpaint: ((this: HTMLCanvasElement, event: CanvasPaintEvent) => unknown) | null;
+    onelementgeometryupdate: ((this: HTMLCanvasElement, event: ElementGeometryUpdateEvent) => unknown) | null;
     requestPaint(): void;
     captureElementImage(element: Element): ElementImage;
     getElementImageDefaultSize(source: DrawSource): ElementImageSize;
