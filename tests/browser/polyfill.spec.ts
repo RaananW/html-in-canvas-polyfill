@@ -316,3 +316,25 @@ test('stops caret blink timer when the focused drawable is removed', async ({ pa
   });
   expect(paintsAfterRemove).toBe(0);
 });
+
+test('non-drawable DOM changes inside one drawable do not re-snapshot an unrelated sibling drawable', async ({ page }) => {
+  const changed = await page.evaluate(async () => {
+    document.body.innerHTML = `
+      <canvas id="c" width="200" height="100" content="drawable" style="display:block;width:100px;height:50px">
+        <div id="a" drawable style="width:40px;height:20px;background:red"></div>
+        <div id="b" drawable style="width:40px;height:20px;background:blue"></div>
+      </canvas>`;
+    const c = document.getElementById('c') as HTMLCanvasElement;
+    const a = document.getElementById('a')!;
+    const nextPaint = () => new Promise<CanvasPaintEvent>((r) => c.addEventListener('paint', r as EventListener, { once: true }));
+    await nextPaint();
+    const child = document.createElement('span');
+    child.textContent = 'hi';
+    a.append(child);
+    const added = (await nextPaint()).changedElements.map((e) => e.id);
+    child.remove();
+    const removed = (await nextPaint()).changedElements.map((e) => e.id);
+    return { added, removed };
+  });
+  expect(changed).toEqual({ added: ['a'], removed: ['a'] });
+});

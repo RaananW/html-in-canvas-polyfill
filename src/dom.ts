@@ -2,11 +2,13 @@ export const HOST_ATTR = 'data-hic-host';
 export const XHTML_NS = 'http://www.w3.org/1999/xhtml';
 
 /** Inherited typography and text-layout properties shared by the host and text-control mirror. */
-export const TEXT_LAYOUT_PROPS = [
-  'direction', 'font-family', 'font-feature-settings', 'font-kerning', 'font-size', 'font-stretch', 'font-style',
-  'font-variant', 'font-weight', 'letter-spacing', 'line-height', 'text-align', 'text-indent', 'text-transform',
-  'white-space', 'word-spacing',
-];
+export const TEXT_LAYOUT_PROPS =
+  'direction font-family font-feature-settings font-kerning font-size font-stretch font-style font-variant font-weight letter-spacing line-height text-align text-indent text-transform white-space word-spacing'.split(
+    ' ',
+  );
+
+export const isTextInput = (el: unknown): el is HTMLInputElement | HTMLTextAreaElement =>
+  el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
 
 /** The unpatched `getComputedStyle`: the polyfill reads its own geometry rules. */
 export const computedStyle: typeof getComputedStyle = globalThis.getComputedStyle?.bind(globalThis);

@@ -120,15 +120,14 @@ export function patch(): void {
     const { width, height } = elementBoxSize(source);
     return { width: width * scaleX, height: height * scaleY };
   });
-  method(canvasProto, 'updateElementGeometry', function (this: HTMLCanvasElement, source: unknown, options?: unknown) {
-    const update = geometryOptions(options);
-    const { state, element } = geometryTarget(this, source);
-    state.geometry.update(element, update);
-  });
-  method(canvasProto, 'clearElementGeometry', function (this: HTMLCanvasElement, source: unknown) {
-    const { state, element } = geometryTarget(this, source);
-    state.geometry.clear(element);
-  });
+  for (const clear of [false, true]) {
+    method(canvasProto, clear ? 'clearElementGeometry' : 'updateElementGeometry', function (this: HTMLCanvasElement, source: unknown, options?: unknown) {
+      const update = clear ? null : geometryOptions(options);
+      const { state, element } = geometryTarget(this, source);
+      if (update) state.geometry.update(element, update);
+      else state.geometry.clear(element);
+    });
+  }
   method(canvasProto, 'getElementTransform', function (this: HTMLCanvasElement, element: unknown) {
     if (!isElement(element)) throw notSource('Element');
     const state = nearestState(element);
@@ -228,7 +227,7 @@ export function patch(): void {
 }
 
 /** Properties the geometry overlay rule overrides. */
-const GEOMETRY_NAMES = ['position', 'top', 'right', 'bottom', 'left', 'inset', 'transform', 'transform-origin', 'translate', 'rotate', 'scale', 'z-index', 'clip-path', 'pointer-events'];
+const GEOMETRY_NAMES = 'position top right bottom left inset transform transform-origin translate rotate scale z-index clip-path pointer-events'.split(' ');
 /** Each of them by both spellings, mapped to its CSS name. */
 const GEOMETRY_PROPS = new Map(
   GEOMETRY_NAMES.flatMap((name) => [
@@ -256,12 +255,14 @@ function authoredValue(geometry: Geometry, element: Element, style: CSSStyleDecl
       watchedRoots.clear();
     });
   }
-  for (const target of [element.ownerDocument, element.getRootNode()]) {
+  const watch = (target: Node) => {
     if (!watchedRoots.has(target)) {
       watchedRoots.add(target);
       domChanges!.observe(target, OBSERVE);
     }
-  }
+  };
+  watch(element.ownerDocument);
+  watch(element.getRootNode());
   let values = authoredCache.get(element);
   if (!values) {
     const read = new Map<string, string>();

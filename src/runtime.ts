@@ -6,6 +6,7 @@ import { resetCaches } from './snapshot/serializer.js';
 
 const states = new Map<HTMLCanvasElement, CanvasState>();
 let observedRoots = new WeakSet<Node>();
+let hasShadow = false;
 let styledRoots = new WeakMap<Node, HTMLStyleElement>();
 const injectedStyles: HTMLStyleElement[] = [];
 let observer: MutationObserver | null = null;
@@ -114,7 +115,7 @@ function injectStyle(root: Node): HTMLStyleElement {
 
 function scan(root: ParentNode): void {
   if (root instanceof HTMLCanvasElement) syncCanvas(root);
-  for (const canvas of root.querySelectorAll('canvas')) syncCanvas(canvas);
+  if (root.firstElementChild) for (const canvas of root.querySelectorAll('canvas')) syncCanvas(canvas);
 }
 
 const isStyleNode = (node: Node) =>
@@ -160,13 +161,20 @@ function onMutations(records: MutationRecord[]): void {
       for (const list of [record.addedNodes, record.removedNodes]) {
         for (const node of list) {
           if (!isElement(node)) continue;
-          structural = true;
+          if (state && !structural) {
+            structural =
+              !!hostState ||
+              state.isDrawable(node) ||
+              (node.firstElementChild ? hasShadow || !!node.querySelector('[drawable]') : !!node.shadowRoot);
+          }
           if (hostState?.mode === 'auto' && node.parentNode !== target) {
             delete (node as unknown as Record<string, unknown>).parentElement;
           }
           if (isStyleNode(node)) globalStyle = true;
           if (node.isConnected) scan(node);
-          else if (node instanceof HTMLCanvasElement || node.querySelector('canvas')) schedule();
+          else if (node instanceof HTMLCanvasElement || (states.size > 0 && node.firstElementChild && node.querySelector('canvas'))) {
+            schedule();
+          }
         }
       }
       if (state) {
@@ -185,6 +193,7 @@ export const OBSERVE: MutationObserverInit = { subtree: true, childList: true, a
 
 export function observeRoot(root: Document | ShadowRoot): void {
   if (!observer || observedRoots.has(root)) return;
+  if (root instanceof ShadowRoot) hasShadow = true;
   observedRoots.add(root);
   observer.observe(root, OBSERVE);
   scan(root);
@@ -197,6 +206,7 @@ const onFontsLoaded = () => {
 export function start(): void {
   if (running) return;
   running = true;
+  hasShadow = false;
   warned = new Set();
   observedRoots = new WeakSet();
   styledRoots = new WeakMap();

@@ -2,7 +2,7 @@ import { composedParent, computedStyle, HOST_ATTR, isElement, px, reverseTreeOrd
 import { Geometry } from '../geometry/state.js';
 import { CanvasPaintEvent } from '../paint/event.js';
 import { SnapshotRecord } from '../snapshot/record.js';
-import { changedMatches, pageRules, sameSignature, type Signature, stateSignature } from '../snapshot/selectors.js';
+import { changedMatches, type PageRules, pageRules, sameSignature, type Signature, stateSignature } from '../snapshot/selectors.js';
 import { deepActiveElement, selectionRange, textControl } from '../snapshot/selection.js';
 import { snapshot, StyleCache } from '../snapshot/serializer.js';
 
@@ -14,25 +14,17 @@ const hostStates = new WeakMap<Element, CanvasState>();
 /** Inherited properties copied from the canvas so the host behaves as if the content were still inside it. */
 const INHERITED_FROM_CANVAS = [
   ...TEXT_LAYOUT_PROPS,
-  'color', 'text-shadow', 'writing-mode', 'visibility', 'cursor', 'color-scheme', 'accent-color', 'caret-color',
-  '-webkit-font-smoothing',
+  ...'color text-shadow writing-mode visibility cursor color-scheme accent-color caret-color -webkit-font-smoothing'.split(' '),
 ];
 
-/** Static layout styles keeping the invisible host aligned over the canvas content box. */
-const HOST_STATIC: Readonly<Record<string, string>> = {
-  'box-sizing': 'content-box',
-  margin: '0px',
-  padding: '0px',
-  border: 'none',
-  // Invisible but still hit-tested. `filter`, not `opacity: 0`: natively the
-  // children are visible to `checkVisibility({ opacityProperty: true })`,
-  // and an `opacity: 0` ancestor would make every one of them report hidden.
-  filter: 'opacity(0)',
-  'pointer-events': 'none',
-  overflow: 'clip',
-  display: 'block',
-  transform: 'none',
-};
+/**
+ * Static layout styles keeping the invisible host aligned over the canvas
+ * content box. `filter`, not `opacity: 0`: natively the children are visible to
+ * `checkVisibility({ opacityProperty: true })`, and an `opacity: 0` ancestor
+ * would make every one of them report hidden.
+ */
+const HOST_STATIC =
+  'box-sizing:content-box;margin:0px;padding:0px;border:none;filter:opacity(0);pointer-events:none;overflow:clip;display:block;transform:none';
 
 /** Native caret blink half-period. */
 const CARET_BLINK_MS = 500;
@@ -210,6 +202,10 @@ export class CanvasState {
     });
     canvas.ownerDocument.addEventListener('selectionchange', () => this.#selectionChanged(), opts);
 
+    for (const d of HOST_STATIC.split(';')) {
+      const [k, v] = d.split(':');
+      this.host.style.setProperty(k!, v!, 'important');
+    }
     this.#layoutHost();
     this.#callbacks.schedule();
   }
@@ -311,15 +307,30 @@ export class CanvasState {
   #restartBlink(): void {
     clearInterval(this.#blinkTimer);
     this.#blinkTimer = undefined;
-    for (const record of this.snapshots.values()) record.caretHidden = false;
-    if (![...this.snapshots.values()].some((r) => r.caretOff)) return;
+    let hasCaret = false;
+    for (const record of this.snapshots.values()) {
+      record.caretHidden = false;
+      if (record.caretOff) hasCaret = true;
+    }
+    if (!hasCaret) return;
+    const flip = (el: Element, record: SnapshotRecord) => {
+      record.caretHidden = !record.caretHidden;
+      this.#blinked.add(el);
+      this.#callbacks.schedule();
+    };
     this.#blinkTimer = setInterval(() => {
       for (const [el, record] of this.snapshots) {
-        if (!record.caretOff) continue;
-        record.caretHidden = !record.caretHidden;
-        this.#blinked.add(el);
+        const off = record.caretOff;
+        if (!off) continue;
+        if (typeof off !== 'function') flip(el, record);
+        else {
+          record.caretOff = null;
+          void off().then(
+            (bmp) => (this.snapshots.get(el) === record ? ((record.caretOff = bmp), flip(el, record)) : bmp.close()),
+            () => {},
+          );
+        }
       }
-      if (this.#blinked.size > 0) this.#callbacks.schedule();
     }, CARET_BLINK_MS);
   }
 
@@ -356,7 +367,6 @@ export class CanvasState {
 
   markStructure(): void {
     this.#structureChanged = true;
-    this.#allDirty = true;
     this.#callbacks.schedule();
   }
 
@@ -404,7 +414,6 @@ export class CanvasState {
     set('position', position);
     set('width', `${width}px`);
     set('height', `${height}px`);
-    for (const k in HOST_STATIC) set(k, HOST_STATIC[k]!);
     // Stay above the canvas so drawn elements with geometry receive hits.
     set('z-index', cs.position !== 'static' && cs.zIndex !== 'auto' ? cs.zIndex : 'auto');
     // `inherit` keeps values such as a unitless line-height, which computed
@@ -417,16 +426,13 @@ export class CanvasState {
     }
     // Mirrored attributes keep descendant selectors (`.chart .label`) and
     // language/direction matching the moved children; the important styles above keep the box.
-    const mirror = (attr: string) => {
+    for (const attr of this.mode === 'auto' ? ['class', 'lang', 'dir'] : ['lang', 'dir']) {
       const value = canvas.getAttribute(attr);
       if (this.host.getAttribute(attr) !== value) {
         if (value === null) this.host.removeAttribute(attr);
         else this.host.setAttribute(attr, value);
       }
-    };
-    if (this.mode === 'auto') mirror('class');
-    mirror('lang');
-    mirror('dir');
+    }
 
     // Move the host by the difference between where it is and where the
     // canvas content box is. This works for any offset parent.
@@ -464,6 +470,7 @@ export class CanvasState {
     for (const el of current) {
       if (!this.#observed.has(el)) {
         this.#observed.add(el);
+        this.#dirty.add(el);
         this.#resizeObserver.observe(el);
       }
     }
@@ -476,6 +483,23 @@ export class CanvasState {
       this.#structureChanged = false;
       this.#syncStructure();
     }
+    let rules: PageRules | null | undefined;
+    let hoverSigs: Map<Element, Signature> | undefined;
+    if (this.#hoverChecks.size > 0) {
+      rules = pageRules(this.canvas.ownerDocument);
+      for (const el of this.#hoverChecks) {
+        const sig = rules ? stateSignature(el, rules) : null;
+        if (!sameSignature(this.#captured.get(el)?.signature ?? null, sig)) {
+          this.#dirty.add(el);
+          (hoverSigs ??= new Map()).set(el, sig);
+        }
+      }
+      this.#hoverChecks.clear();
+    }
+    const hasPaint = this.#ready.size > 0 || this.#blinked.size > 0 || this.#paintRequested;
+    if (!this.#allDirty && !this.#dirty.size && !this.#animating.size && !hasPaint) {
+      return this.#inFlight.size > 0;
+    }
     this.#layoutHost();
     // Layout may have moved the live boxes that carry hit-test geometry.
     this.geometry.invalidate();
@@ -483,11 +507,6 @@ export class CanvasState {
       this.#allDirty = false;
       for (const el of this.#observed) this.#dirty.add(el);
     }
-    for (const el of this.#hoverChecks) {
-      const last = this.#captured.get(el);
-      if (!last || !sameSignature(last.signature, stateSignature(el))) this.#dirty.add(el);
-    }
-    this.#hoverChecks.clear();
     const now = performance.now();
     for (const el of this.#animating) {
       if (!el.isConnected || !el.getAnimations({ subtree: true }).some((a) => a.playState === 'running')) {
@@ -499,28 +518,28 @@ export class CanvasState {
       if (this.#dirty.has(el) || this.#inFlight.has(el) || now < (this.#nextCapture.get(el) ?? 0)) continue;
       this.#dirty.add(el);
     }
-    for (const el of this.#dirty) {
-      if (!this.#observed.has(el)) continue;
-      if (this.#inFlight.has(el)) this.#redo.add(el);
-      else this.#capture(el);
+    if (this.#dirty.size > 0) {
+      if (rules === undefined) rules = pageRules(this.canvas.ownerDocument);
+      for (const el of this.#dirty) {
+        if (!this.#observed.has(el)) continue;
+        if (this.#inFlight.has(el)) this.#redo.add(el);
+        else this.#capture(el, rules, hoverSigs?.get(el));
+      }
+      this.#dirty.clear();
     }
-    this.#dirty.clear();
 
-    if (this.#ready.size > 0 || this.#blinked.size > 0 || this.#paintRequested) {
-      // Like native, every drawable has a paint record by the time paint fires.
-      const firstCapture = [...this.#inFlight.keys()].some((el) => !this.snapshots.has(el) && !this.#ready.has(el));
+    if (hasPaint && ![...this.#inFlight.keys()].some((el) => !this.snapshots.has(el) && !this.#ready.has(el))) {
       // A snapshot waits for the others that started in the same tick.
       const running = new Set(this.#inFlight.values());
-      const held = [...this.#ready.values()].some(([, batch]) => running.has(batch));
-      if (!firstCapture && !held) this.#dispatchPaint();
+      if (![...this.#ready.values()].some(([, batch]) => running.has(batch))) this.#dispatchPaint();
     }
     return this.#inFlight.size > 0 || this.#dirty.size > 0 || this.#animating.size > 0;
   }
 
-  #capture(el: Element): void {
+  #capture(el: Element, rules: PageRules | null, sig?: Signature): void {
     const batch = this.#ticks;
     this.#inFlight.set(el, batch);
-    const styles = this.#styleCache ? { cache: this.#styleCache, fresh: this.#freshStyles(el) } : undefined;
+    const styles = this.#styleCache ? { cache: this.#styleCache, fresh: this.#freshStyles(el, rules, sig) } : undefined;
     const scaleX = this.#scaleX;
     const scaleY = this.#scaleY;
     // Cloning the element and reading its styles, the main-thread work, runs
@@ -535,7 +554,7 @@ export class CanvasState {
     });
     const ms = performance.now() - started;
     if (styles) {
-      if (pageRules(el.ownerDocument)?.containers) this.#recordContainers(el);
+      if (rules?.containers) this.#recordContainers(el);
       this.#scheduleRecheck(el, this.#styleCache!.reusedList);
     }
     // Visible in DevTools' performance panel, and read by scripts/bench.mjs.
@@ -551,7 +570,6 @@ export class CanvasState {
         (result) => {
           if (!this.#observed.has(el)) {
             result.bitmap?.close();
-            result.caretOff?.close();
             return;
           }
           this.#ready.get(el)?.[0].release();
@@ -571,9 +589,8 @@ export class CanvasState {
    * Which elements of `el` the next snapshot must read in full, and records
    * what it's taken against (docs/INCREMENTAL.md).
    */
-  #freshStyles(el: Element): (e: Element) => boolean {
-    const rules = pageRules(el.ownerDocument);
-    const signature = rules ? stateSignature(el, rules) : null;
+  #freshStyles(el: Element, rules: PageRules | null, precomputed?: Signature): (e: Element) => boolean {
+    const signature = precomputed ?? (rules ? stateSignature(el, rules) : null);
     const viewport = `${innerWidth}x${innerHeight}`;
     const last = this.#captured.get(el);
     const changes = this.#styleChanges.get(el);
@@ -581,15 +598,14 @@ export class CanvasState {
     const context: CaptureContext = { signature, key: rules?.key ?? '', viewport };
     this.#captured.set(el, context);
     const cache = this.#styleCache!;
-    // Container queries follow container sizes, which come from layout: compare
-    // the sizes of the containers this drawable met last time.
-    const containers = rules?.containers ? sizes(this.#queryContainers.get(el) ?? []) : undefined;
     cache.read = cache.reused = 0;
     cache.containers = [];
     cache.reusedList = [];
     const all = () => true;
     if (!last || !rules || changes === 'all' || last.key !== rules.key || last.viewport !== viewport) return all;
-    if (rules.containers && last.containers !== containers) return all;
+    // Container queries follow container sizes, which come from layout: compare
+    // the sizes of the containers this drawable met last time.
+    if (rules.containers && last.containers !== sizes(this.#queryContainers.get(el) ?? [])) return all;
     const matched = changedMatches(last.signature, signature);
     if (!matched) return all;
     const roots = new Set(changes);
@@ -622,17 +638,12 @@ export class CanvasState {
    */
   #scheduleRecheck(el: Element, reused: Array<[Element, string | null]>): void {
     if (reused.length === 0) this.#recheck.delete(el);
-    else this.#recheck.set(el, [...reused]);
+    else this.#recheck.set(el, reused);
     if (this.#recheck.size === 0 || this.#cancelRecheck) return;
     const ric = globalThis.requestIdleCallback as typeof requestIdleCallback | undefined;
     const later = (fn: () => void) => {
-      if (ric) {
-        const id = ric(fn, { timeout: 1000 });
-        this.#cancelRecheck = () => cancelIdleCallback(id);
-      } else {
-        const id = setTimeout(fn, 50);
-        this.#cancelRecheck = () => clearTimeout(id);
-      }
+      const id = ric ? ric(fn, { timeout: 1000 }) : setTimeout(fn, 50);
+      this.#cancelRecheck = () => (ric ? cancelIdleCallback(id as number) : clearTimeout(id));
     };
     const slice = () => {
       this.#cancelRecheck = null;
@@ -662,7 +673,7 @@ export class CanvasState {
 
   /** The query containers in and above `el`, and their sizes, for the next snapshot to compare. */
   #recordContainers(el: Element): void {
-    const list = [...this.#styleCache!.containers];
+    const list = this.#styleCache!.containers;
     for (let n = el.parentElement; n; n = n.parentElement) {
       if (computedStyle(n).containerType !== 'normal') list.push(n);
     }

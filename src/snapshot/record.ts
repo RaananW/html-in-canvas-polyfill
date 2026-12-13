@@ -6,8 +6,8 @@ export type SnapshotSize = Pick<SnapshotRecord, 'width' | 'height' | 'cssWidth' 
 /** A ref-counted snapshot shared by the canvas and any ElementImage. */
 export class SnapshotRecord {
   readonly #on: ImageBitmap | null;
-  /** The snapshot with its caret hidden, when it has a caret. */
-  readonly caretOff: ImageBitmap | null;
+  /** The caret-hidden bitmap, or a lazy renderer until the first blink. */
+  caretOff: ImageBitmap | (() => Promise<ImageBitmap>) | null;
   /** The blink phase: true while the caret is hidden. */
   caretHidden = false;
   /** Bitmap size in canvas grid pixels. */
@@ -40,7 +40,7 @@ export class SnapshotRecord {
 
   /** The bitmap to draw in the current blink phase. */
   get bitmap(): ImageBitmap | null {
-    return this.caretHidden && this.caretOff ? this.caretOff : this.#on;
+    return this.caretHidden && this.caretOff && typeof this.caretOff !== 'function' ? this.caretOff : this.#on;
   }
 
   retain(): this {
@@ -51,7 +51,8 @@ export class SnapshotRecord {
   release(): void {
     if (--this.#refs === 0) {
       this.#on?.close();
-      this.caretOff?.close();
+      if (this.caretOff && typeof this.caretOff !== 'function') this.caretOff.close();
+      this.caretOff = null;
     }
   }
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parseDrawArgs, toDrawImageArgs } from '../../src/contexts/draw';
+import { isDirectCopy, uploadRegion } from '../../src/contexts/upload';
 import { SnapshotRecord } from '../../src/snapshot/record';
 
 // 50×20 CSS px element, rasterized at 2 device px per CSS px, canvas grid scale 2.
@@ -42,5 +43,20 @@ describe('toDrawImageArgs', () => {
 
   it('maps the source rect and keeps an explicit destination', () => {
     expect(toDrawImageArgs(record, [10, 5, 20, 10, 1, 2, 3, 4])).toEqual([20, 10, 40, 20, 1, 2, 3, 4]);
+  });
+});
+
+describe('uploadRegion', () => {
+  it('keeps full-element uploads eligible for direct copy despite non-integer CSS/bitmap ratios', () => {
+    // 49 * (54 / 49) drifts in IEEE-754 float arithmetic; exact full-dimension scaling avoids it.
+    const fractional = new SnapshotRecord(
+      { bitmap: {} as ImageBitmap, width: 54, height: 32, cssWidth: 49, cssHeight: 29 },
+      54 / 49,
+      32 / 29,
+      null,
+    );
+    const region = uploadRegion(fractional);
+    expect(region).toEqual({ x: 0, y: 0, w: 54, h: 32, width: 54, height: 32 });
+    expect(isDirectCopy(fractional, region)).toBe(true);
   });
 });

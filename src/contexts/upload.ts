@@ -35,22 +35,19 @@ export function uploadRegion(
   width?: unknown,
   height?: unknown,
 ): UploadRegion {
+  const { width: rw, height: rh, cssWidth: cw, cssHeight: ch, defaultWidth: dw, defaultHeight: dh } = record;
   const x = num(sx) ?? 0;
   const y = num(sy) ?? 0;
-  const w = num(sw) ?? record.cssWidth - x;
-  const h = num(sh) ?? record.cssHeight - y;
-  const ratio = (n: number, d: number) => (d > 0 ? n / d : 0);
-  const kx = ratio(record.width, record.cssWidth);
-  const ky = ratio(record.height, record.cssHeight);
-  const gx = ratio(record.defaultWidth, record.cssWidth);
-  const gy = ratio(record.defaultHeight, record.cssHeight);
+  const w = num(sw) ?? cw - x;
+  const h = num(sh) ?? ch - y;
+  const scale = (v: number, out: number, total: number) => (v === total ? out : total > 0 ? (v * out) / total : 0);
   return {
-    x: x * kx,
-    y: y * ky,
-    w: w * kx,
-    h: h * ky,
-    width: Math.max(0, Math.round(num(width) ?? w * gx)),
-    height: Math.max(0, Math.round(num(height) ?? h * gy)),
+    x: scale(x, rw, cw),
+    y: scale(y, rh, ch),
+    w: scale(w, rw, cw),
+    h: scale(h, rh, ch),
+    width: Math.max(0, Math.round(num(width) ?? scale(w, dw, cw))),
+    height: Math.max(0, Math.round(num(height) ?? scale(h, dh, ch))),
   };
 }
 
@@ -76,14 +73,23 @@ export function resetUploadScratch(): void {
   scratch = undefined;
 }
 
-/** Renders the region into a shared canvas of the destination size. Valid until the next call. */
-export function rasterize(record: SnapshotRecord, r: UploadRegion): HTMLCanvasElement | OffscreenCanvas {
+/** Shared scratch canvas, resized only when dimensions change, otherwise cleared. */
+export function scratch2d(width: number, height: number): [HTMLCanvasElement | OffscreenCanvas, CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D] {
   // Workers have no document.
   scratch ??= typeof document === 'undefined' ? new OffscreenCanvas(1, 1) : document.createElement('canvas');
-  // Assigning the size clears the canvas, even when it is unchanged.
-  scratch.width = r.width;
-  scratch.height = r.height;
-  const ctx = scratch.getContext('2d')!;
+  const ctx = scratch.getContext('2d') as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+  if (scratch.width !== width || scratch.height !== height) {
+    scratch.width = width;
+    scratch.height = height;
+  } else {
+    ctx.clearRect(0, 0, width, height);
+  }
+  return [scratch, ctx];
+}
+
+/** Renders the region into a shared canvas of the destination size. Valid until the next call. */
+export function rasterize(record: SnapshotRecord, r: UploadRegion): HTMLCanvasElement | OffscreenCanvas {
+  const [canvas, ctx] = scratch2d(r.width, r.height);
   if (record.bitmap && r.w > 0 && r.h > 0) ctx.drawImage(record.bitmap, r.x, r.y, r.w, r.h, 0, 0, r.width, r.height);
-  return scratch;
+  return canvas;
 }

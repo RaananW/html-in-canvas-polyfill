@@ -31,8 +31,8 @@ export function drawMatrix(ctxTransform: DOMMatrixReadOnly, input: DrawGeometryI
   }
   const kx = dw / sw;
   const ky = dh / sh;
-  if (![kx, ky, sx, sy, dx, dy].every(Number.isFinite)) return null;
-  return DOMMatrix.fromMatrix(ctxTransform).translate(dx, dy).scale(kx, ky).translate(-sx, -sy);
+  if (!Number.isFinite(kx + ky + sx + sy + dx + dy)) return null;
+  return DOMMatrix.fromMatrix(ctxTransform).translateSelf(dx, dy).scaleSelf(kx, ky).translateSelf(-sx, -sy);
 }
 
 /** Maps a grid-space matrix to the canvas border box in CSS pixels. */
@@ -43,11 +43,11 @@ export function gridToCanvas(
   scaleX: number,
   scaleY: number,
 ): DOMMatrix {
-  return new DOMMatrix().translate(contentLeft, contentTop).scale(1 / scaleX, 1 / scaleY).multiply(grid);
+  return new DOMMatrix().translateSelf(contentLeft, contentTop).scaleSelf(1 / scaleX, 1 / scaleY).multiplySelf(grid);
 }
 
 export function isFiniteMatrix(m: DOMMatrixReadOnly): boolean {
-  return m.toFloat64Array().every(Number.isFinite);
+  return m.is2D ? Number.isFinite(m.a + m.b + m.c + m.d + m.e + m.f) : m.toFloat64Array().every(Number.isFinite);
 }
 
 const cleanZero = (v: number) => (v === 0 ? 0 : v);
@@ -83,7 +83,7 @@ export function originOf(value: string | undefined, width: number, height: numbe
 export function translateMatrix(value: string | undefined, width: number, height: number): DOMMatrix {
   if (none(value)) return new DOMMatrix();
   const [tx, ty, tz] = value.split(/\s+/);
-  return new DOMMatrix().translate(px(tx, width), px(ty, height), px(tz, 0));
+  return new DOMMatrix().translateSelf(px(tx, width), px(ty, height), px(tz, 0));
 }
 
 /** The matrix of a computed `rotate` value. */
@@ -100,7 +100,7 @@ export function scaleMatrix(value: string | undefined): DOMMatrix {
   if (none(value)) return new DOMMatrix();
   const [sx = '1', sy, sz] = value.split(/\s+/);
   const x = parseFloat(sx);
-  return new DOMMatrix().scale(x, sy === undefined ? x : parseFloat(sy), sz === undefined ? 1 : parseFloat(sz));
+  return new DOMMatrix().scaleSelf(x, sy === undefined ? x : parseFloat(sy), sz === undefined ? 1 : parseFloat(sz));
 }
 
 /**
@@ -110,13 +110,13 @@ export function scaleMatrix(value: string | undefined): DOMMatrix {
 export function localTransform(cs: TransformStyle, width: number, height: number): DOMMatrix | null {
   if (none(cs.transform) && none(cs.translate) && none(cs.rotate) && none(cs.scale)) return null;
   const [originX, originY, originZ] = originOf(cs.transformOrigin, width, height);
-  let m = new DOMMatrix()
-    .translate(originX, originY, originZ)
-    .multiply(translateMatrix(cs.translate, width, height))
-    .multiply(rotateMatrix(cs.rotate))
-    .multiply(scaleMatrix(cs.scale));
-  if (!none(cs.transform)) m = m.multiply(new DOMMatrix(cs.transform));
-  return m.translate(-originX, -originY, -originZ);
+  const m = new DOMMatrix()
+    .translateSelf(originX, originY, originZ)
+    .multiplySelf(translateMatrix(cs.translate, width, height))
+    .multiplySelf(rotateMatrix(cs.rotate))
+    .multiplySelf(scaleMatrix(cs.scale));
+  if (!none(cs.transform)) m.multiplySelf(new DOMMatrix(cs.transform));
+  return m.translateSelf(-originX, -originY, -originZ);
 }
 
 /**
@@ -147,17 +147,17 @@ export interface LockedTransform {
 export function overlayTransform(x: DOMMatrixReadOnly, locked: LockedTransform = {}): string | null {
   const [ox, oy, oz] = locked.origin ?? [0, 0, 0];
   // The transform the properties must produce about the origin.
-  const n = new DOMMatrix().translate(-ox, -oy, -oz).multiply(x).translate(ox, oy, oz);
+  const n = new DOMMatrix().translateSelf(-ox, -oy, -oz).multiplySelf(x).translateSelf(ox, oy, oz);
   const free = 'translate:none!important;rotate:none!important;scale:none!important;';
   if (!locked.transform) {
-    let parts = new DOMMatrix();
-    for (const m of [locked.translate, locked.rotate, locked.scale]) if (m) parts = parts.multiply(m);
-    const t = parts.isIdentity ? n : parts.inverse().multiply(n);
+    const parts = new DOMMatrix();
+    for (const m of [locked.translate, locked.rotate, locked.scale]) if (m) parts.multiplySelf(m);
+    const t = parts.isIdentity ? n : parts.invertSelf().multiplySelf(n);
     return isFiniteMatrix(t) ? `transform:${cssMatrix(t)}!important;${free}` : null;
   }
   if (locked.translate || locked.rotate || locked.scale) return null;
   // translate · rotate · scale about z: any 2D geometry without skew.
-  const p = n.multiply(locked.transform.inverse());
+  const p = n.multiplySelf(locked.transform.inverse());
   const sy = Math.hypot(p.c, p.d);
   // A reflection goes into the x scale.
   const sx = Math.hypot(p.a, p.b) * (p.a * p.d - p.b * p.c < 0 ? -1 : 1);
@@ -165,7 +165,7 @@ export function overlayTransform(x: DOMMatrixReadOnly, locked: LockedTransform =
   const angle = (Math.atan2(p.b / sx, p.a / sx) * 180) / Math.PI;
   // Rebuild what the browser will compute and require it to match.
   const want = p.toFloat64Array();
-  const got = new DOMMatrix().translate(p.e, p.f).rotate(angle).scale(sx, sy).toFloat64Array();
+  const got = new DOMMatrix().translateSelf(p.e, p.f).rotate(angle).scaleSelf(sx, sy).toFloat64Array();
   if (!want.every((v, i) => Math.abs(v - got[i]!) <= 1e-6 * Math.max(1, Math.abs(v)))) return null;
   return `translate:${cleanZero(p.e)}px ${cleanZero(p.f)}px!important;rotate:${cleanZero(angle)}deg!important;scale:${cleanZero(sx)} ${cleanZero(sy)}!important;`;
 }

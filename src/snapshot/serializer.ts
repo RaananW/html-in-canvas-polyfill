@@ -4,9 +4,9 @@
 // SVG and convert it to a bitmap. See docs/SPIKE.md for the measurements
 // behind these choices.
 
-import { computedStyle, elementBoxSize, hiddenBox, px, rulesOf, styleSheetsOf, XHTML_NS } from '../dom.js';
+import { computedStyle, elementBoxSize, hiddenBox, isTextInput, px, rulesOf, styleSheetsOf, XHTML_NS } from '../dom.js';
 import { GEOMETRY_ATTR } from '../geometry/state.js';
-import { decodeSvg, toBitmap } from './bitmap.js';
+import { renderSvg } from './bitmap.js';
 import {
   CARET_VAR,
   caretBefore,
@@ -79,12 +79,14 @@ interface StyleEntry {
   pseudos?: number;
 }
 
+const keptValue = (kept: StyleEntry, name: string) => kept.values.get(name) ?? kept.defaults.get(name) ?? '';
+
 /**
  * Updates the layout values of a reused element in place, clearing `css`
  * when any value changes. Logical properties mirror physical ones, so when no
  * physical value changed in a mapped writing mode, none of them changed either.
  */
-function relayout(el: Element, cs: CSSStyleDeclaration, kept: StyleEntry, defaults: Map<string, string>): void {
+function relayout(el: Element, cs: CSSStyleDeclaration, kept: StyleEntry): void {
   const out = kept.layout;
   let changed = false;
   const set = (n: string, v: string) => {
@@ -102,13 +104,12 @@ function relayout(el: Element, cs: CSSStyleDeclaration, kept: StyleEntry, defaul
   if (checkGeometry) for (const n of GEOMETRY_OVERRIDES) read(n);
   if (checkGeometry || out.get('position') !== 'static') for (const side of SIDES) read(side);
   if (checkGeometry || resized) for (const n of TRANSFORM_PROPS) read(n);
-  const value = (n: string) => kept.values.get(n) ?? defaults.get(n) ?? '';
-  if (value('display').includes('grid')) for (const n of GRID_PROPS) read(n);
-  const wm = value('writing-mode');
+  if (keptValue(kept, 'display').includes('grid')) for (const n of GRID_PROPS) read(n);
+  const wm = keptValue(kept, 'writing-mode');
   const horiz = wm === 'horizontal-tb';
   const mapped = horiz || wm === 'vertical-rl' || wm === 'vertical-lr';
   if (!mapped || changed) {
-    const rtl = value('direction') === 'rtl';
+    const rtl = keptValue(kept, 'direction') === 'rtl';
     // In SIDES [top=0, right=1, bottom=2, left=3], opposite side is index ^ 2.
     const bs = horiz ? 0 : wm === 'vertical-rl' ? 1 : 3;
     const is = horiz ? (rtl ? 1 : 3) : rtl ? 2 : 0;
@@ -142,7 +143,6 @@ let layoutNames: string[] | null = null;
 let nonLayoutNames: string[] | null = null;
 let inheritedNames: Set<string> | null = null;
 
-const isTextInput = (el: Element) => el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
 const hasContent = (c: string) => c !== 'none' && c !== 'normal' && c !== '';
 const pseudoMask = (el: Element) =>
   (hasContent(computedStyle(el, '::before').content) ? 1 : 0) |
@@ -189,7 +189,7 @@ export class StyleCache {
     if (!pseudo && kept.pseudos !== undefined && pseudoMask(el) !== kept.pseudos) return false;
     for (const names of [nonLayoutNames!, this.customProps]) {
       for (const name of names) {
-        if (cs.getPropertyValue(name) !== (kept.values.get(name) ?? kept.defaults.get(name) ?? '')) return false;
+        if (cs.getPropertyValue(name) !== keptValue(kept, name)) return false;
       }
     }
     return true;
@@ -199,8 +199,8 @@ export class StyleCache {
 export interface SnapshotResult {
   /** Null when the element has an empty border box. */
   bitmap: ImageBitmap | null;
-  /** The same snapshot without the caret, when it has one (the other blink phase). */
-  caretOff?: ImageBitmap | null;
+  /** Lazy renderer for the same snapshot without the caret, when it has one. */
+  caretOff?: (() => Promise<ImageBitmap>) | null;
   /** Bitmap size in device pixels. */
   width: number;
   height: number;
@@ -305,7 +305,7 @@ function readStyle(
   if (entry?.base !== undefined && entry.defaults === defaults && !styles.fresh(el)) {
     styles.cache.reused++;
     styles.cache.reusedList.push([el, pseudo]);
-    relayout(el, cs, entry, defaults);
+    relayout(el, cs, entry);
   } else {
     styles.cache.read++;
     const values = new Map<string, string>();
@@ -341,8 +341,8 @@ function styleCss(
   style: ReadStyle,
   parent: Style | null,
   customProps: ReadonlySet<string>,
-  skipFill: boolean,
-  skipHeight: boolean,
+  skipFill = false,
+  skipHeight = false,
 ): string {
   const { defaults, entry } = style;
   const themed = () => style.get('appearance') !== defaults.get('appearance');
@@ -356,7 +356,6 @@ function styleCss(
 }
 
 const LIST_TAGS = 'ul,ol,menu,dir';
-const LISTS = new Set(LIST_TAGS.split(','));
 
 // UA defaults differ per input type (a checkbox has margins, a text input does
 // not), and UA rules key on state and context too: a `:disabled` field turns
@@ -371,7 +370,7 @@ function getDefaultStyle(src: Element, pseudo: string | null, cs?: CSSStyleDecla
   const type = src instanceof HTMLInputElement ? src.type : '';
   const appearance = pseudo ? '' : (cs ?? computedStyle(src)).appearance;
   const disabled = ('disabled' in src || tag.includes('-')) && src.matches(':disabled');
-  const nested = ns === XHTML_NS && LISTS.has(tag) && !!src.parentElement?.closest(LIST_TAGS);
+  const nested = ns === XHTML_NS && src.matches(LIST_TAGS) && !!src.parentElement?.closest(LIST_TAGS);
   const key = `${ns}|${tag}[${type}]${pseudo ?? ''}${disabled ? ':' : ''}${nested ? '>' : ''}`;
   const read = (key: string, appearance = '') => {
     let style = defaultStyleCache.get(key);
@@ -404,6 +403,7 @@ function inlineUrl(url: string): Promise<string | null> {
   if (url.startsWith('data:')) return Promise.resolve(url);
   let pending = resourceCache.get(url);
   if (!pending) {
+    if (resourceCache.size >= 128) resourceCache.delete(resourceCache.keys().next().value!);
     pending = fetch(url, { mode: 'cors', credentials: 'same-origin' })
       .then((r) => (r.ok ? r.blob() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then(
@@ -415,7 +415,10 @@ function inlineUrl(url: string): Promise<string | null> {
             reader.readAsDataURL(blob);
           }),
       )
-      .catch(() => null);
+      .catch(() => {
+        resourceCache.delete(url);
+        return null;
+      });
     resourceCache.set(url, pending);
   }
   return pending;
@@ -427,10 +430,7 @@ async function inlineCssUrls(value: string, base: string): Promise<string> {
   const matches = [...value.matchAll(URL_RE)];
   if (matches.length === 0) return value;
   const replacements = await Promise.all(
-    matches.map(async (m) => {
-      const data = await inlineUrl(new URL(m[2]!, base).href);
-      return `url("${data ?? TRANSPARENT_PIXEL}")`;
-    }),
+    matches.map((m) => inlineUrl(new URL(m[2]!, base).href).then((data) => `url("${data ?? TRANSPARENT_PIXEL}")`)),
   );
   let i = 0;
   return value.replace(URL_RE, () => replacements[i++]!);
@@ -450,16 +450,12 @@ interface CloneContext {
   overlays: string[];
 }
 
-const INHERITED_PREFIXES = ['font', 'text-', '-webkit-text-', 'list-style', 'fill', 'stroke', 'marker', 'white-space', 'word-', 'letter-', 'line-', 'hyphen', 'ruby', 'math-'];
-const INHERITED = new Set([
-  'color', 'direction', 'writing-mode', 'visibility', 'quotes', 'tab-size', 'overflow-wrap',
-  'accent-color', 'color-scheme', 'border-collapse', 'border-spacing', 'caption-side',
-  'empty-cells', 'orphans', 'widows', 'paint-order', 'image-rendering',
-  'dominant-baseline', 'shape-rendering', 'clip-rule', 'color-interpolation',
-  'color-rendering', 'print-color-adjust', 'forced-color-adjust', '-webkit-locale', '-webkit-font-smoothing',
-  '-moz-osx-font-smoothing', '-webkit-border-horizontal-spacing', '-webkit-border-vertical-spacing',
-  '-webkit-rtl-ordering', '-webkit-highlight', 'hanging-punctuation',
-]);
+const INHERITED_PREFIXES = 'font text- -webkit-text- list-style fill stroke marker white-space word- letter- line- hyphen ruby math-'.split(' ');
+const INHERITED = new Set(
+  'color direction writing-mode visibility quotes tab-size overflow-wrap accent-color color-scheme border-collapse border-spacing caption-side empty-cells orphans widows paint-order image-rendering dominant-baseline shape-rendering clip-rule color-interpolation color-rendering print-color-adjust forced-color-adjust -webkit-locale -webkit-font-smoothing -moz-osx-font-smoothing -webkit-border-horizontal-spacing -webkit-border-vertical-spacing -webkit-rtl-ordering -webkit-highlight hanging-punctuation'.split(
+    ' ',
+  ),
+);
 // Prefix exceptions: text-decoration propagates rather than inherits.
 const NOT_INHERITED = /^text-(decoration|overflow|box)|^-webkit-text-decorations|^line-clamp/;
 
@@ -556,28 +552,23 @@ function applyCss(css: string, ctx: CloneContext, apply: (css: string) => void):
 
 const PSEUDOS = ['::before', '::after', '::placeholder'] as const;
 
-function clonePseudo(
-  src: Element,
-  clone: Element,
-  hostStyle: ReadStyle,
-  ctx: CloneContext,
-): void {
+function clonePseudo(src: Element, clone: Element, hostStyle: ReadStyle, ctx: CloneContext): void {
   const known = hostStyle.entry?.pseudos;
   const textInput = isTextInput(src);
   if (known === 0 && !textInput) return;
   let mask = 0;
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < (textInput ? 3 : 2); i++) {
     const pseudo = PSEUDOS[i]!;
-    const bit = 1 << i;
-    const isPlaceholder = i === 2;
-    if (isPlaceholder ? !textInput : known !== undefined && !(known & bit)) continue;
+    if (i < 2 && known !== undefined && !(known & (1 << i))) continue;
     const cs = computedStyle(src, pseudo);
     const content = cs.content;
-    if (!isPlaceholder && !hasContent(content)) continue;
-    if (!isPlaceholder) mask |= bit;
+    if (i < 2) {
+      if (!hasContent(content)) continue;
+      mask |= 1 << i;
+    }
     const style = readStyle(src, pseudo, ctx, cs);
-    let css = styleCss(style, hostStyle, ctx.customProps, false, false);
-    if (!isPlaceholder && style.get('content') === style.defaults.get('content')) css = joinCss(css, `content:${content}`);
+    let css = styleCss(style, hostStyle, ctx.customProps);
+    if (i < 2 && style.get('content') === style.defaults.get('content')) css = joinCss(css, `content:${content}`);
     collectFamilies(style.get('font-family'), ctx.families);
     const cls = `hic-p${++pseudoCounter}`;
     clone.classList.add(cls);
@@ -623,17 +614,13 @@ function flatChildren(el: Element): ArrayLike<Node> {
   return el.childNodes;
 }
 
-function cloneNode(
-  src: Node,
-  parentStyle: Style | null,
-  ctx: CloneContext,
-  isRoot: boolean,
-): Node | null {
+function cloneNode(src: Node, parentStyle: Style | null, ctx: CloneContext): Node | null {
   if (src.nodeType === Node.TEXT_NODE) return cloneText(src as Text, ctx.sel);
   if (src.nodeType !== Node.ELEMENT_NODE) return null;
   const el = src as Element;
   if (el.localName === 'script' || el.localName === 'style' || el.localName === 'noscript') return null;
 
+  const isRoot = el === ctx.root;
   const boundary = !isRoot && ctx.isBoundary?.(el);
   if (boundary && computedStyle(el).display === 'inline') {
     // Nested drawables have their own snapshots. An inline one can wrap and
@@ -643,7 +630,7 @@ function cloneNode(
     ctx.isBoundary = (e) => e !== el && isBoundary!(e);
     let box: Node | null;
     try {
-      box = cloneNode(src, parentStyle, ctx, false);
+      box = cloneNode(src, parentStyle, ctx);
     } finally {
       ctx.isBoundary = isBoundary;
     }
@@ -662,7 +649,7 @@ function cloneNode(
     // Nested drawables have their own snapshots. Keep the box so siblings lay
     // out the same, but paint nothing.
     const { width, height } = elementBoxSize(el);
-    const base = styleCss(style, parentStyle, ctx.customProps, skipFill, false).replace(/url\([^)]*\)/g, 'none');
+    const base = styleCss(style, parentStyle, ctx.customProps, skipFill).replace(/url\([^)]*\)/g, 'none');
     const box = el.localName === 'canvas'
       ? document.createElement('span')
       : document.createElementNS(el.namespaceURI ?? XHTML_NS, el.localName);
@@ -697,9 +684,8 @@ function cloneNode(
     // A snapshot cannot scroll: clip instead, but keep the space classic
     // scrollbars take so content wraps exactly as in the live element.
     const he = el as HTMLElement;
-    const cs = computedStyle(el);
-    const gutterX = he.offsetWidth - he.clientWidth - px(cs.borderLeftWidth) - px(cs.borderRightWidth);
-    const gutterY = he.offsetHeight - he.clientHeight - px(cs.borderTopWidth) - px(cs.borderBottomWidth);
+    const gutterX = he.offsetWidth - he.clientWidth - px(style.get('border-left-width') ?? '') - px(style.get('border-right-width') ?? '');
+    const gutterY = he.offsetHeight - he.clientHeight - px(style.get('border-top-width') ?? '') - px(style.get('border-bottom-width') ?? '');
     css += `;overflow:hidden${gutterX > 0 || gutterY > 0 ? ';scrollbar-gutter:stable' : ''}`;
   }
   if (el instanceof HTMLInputElement && el.scrollLeft !== 0) {
@@ -739,7 +725,7 @@ function cloneNode(
   for (let i = 0; i < children.length; i++) {
     const caret = caretBefore(el, i, ctx.sel);
     if (caret) target.appendChild(caret);
-    const c = cloneNode(children[i]!, style, ctx, false);
+    const c = cloneNode(children[i]!, style, ctx);
     if (c) target.appendChild(c);
   }
   const caret = caretBefore(el, children.length, ctx.sel);
@@ -781,9 +767,9 @@ const VAR_RE = /var\(\s*(--[\w-]+)/g;
  * attributes survive cloning, so those rules still match in the snapshot as
  * long as they do not depend on ancestors outside `root`.
  */
-function scanSheets(root: Element): [Array<[string, string, string]>, Array<[string, string]>, Set<string>] {
+function scanSheets(root: Element): [Array<[string, string, string]>, Array<[string, string, string]>, Set<string>] {
   const fontFaces: Array<[string, string, string]> = [];
-  const pseudoRules: Array<[string, string]> = [];
+  const pseudoRules: Array<[string, string, string]> = [];
   const customProps = new Set<string>();
   const doc = root.ownerDocument;
   const rootNode = root.getRootNode();
@@ -817,7 +803,7 @@ function scanSheets(root: Element): [Array<[string, string, string]>, Array<[str
         fontFaces.push([key, rule.cssText, base]);
       } else if (matchesWithin(root, key)) {
         const cssText = rule.cssText;
-        pseudoRules.push([cssText, base]);
+        pseudoRules.push(['', cssText, base]);
         for (const m of cssText.matchAll(VAR_RE)) customProps.add(m[1]!);
       }
     }
@@ -845,26 +831,28 @@ export async function snapshot(el: Element, opts: SnapshotOptions): Promise<Snap
     sel: readSelection(),
     overlays: [],
   };
-  const clone = cloneNode(el, null, ctx, true) as Element;
-  const toInline = [
-    ...fontFaces.filter(([f]) => ctx.families!.has(f)).map(([, t, b]) => inlineCssUrls(t, b)),
-    ...pseudoRules.map(([t, b]) => inlineCssUrls(t, b)),
-  ];
-  if (ctx.pending.length > 0) await Promise.all(ctx.pending);
-  const css = `${toInline.length > 0 ? (await Promise.all(toInline)).join('\n') : ''}\n${ctx.pseudoRules.join('\n')}`;
+  const clone = cloneNode(el, null, ctx) as Element;
+  const toInline = [...fontFaces.filter(([f]) => ctx.families!.has(f)), ...pseudoRules].map(([, t, b]) => inlineCssUrls(t, b));
+  const inlined = await Promise.all(toInline);
+  await Promise.all(ctx.pending);
+  const css = [...inlined, ...ctx.pseudoRules].join('\n');
 
   const body = new XMLSerializer().serializeToString(clone) + ctx.overlays.join('');
-  const svgFor = (caret: string) =>
-    // Scale with a CSS transform rather than viewBox: WebKit rasterizes
-    // foreignObject content at 1x and ignores the viewBox scale.
+  // Scale with a CSS transform rather than viewBox: WebKit rasterizes
+  // foreignObject content at 1x and ignores the viewBox scale.
+  const head =
     `<svg xmlns="${SVG_NS}" width="${width}" height="${height}">` +
     `<foreignObject x="0" y="0" width="${width}" height="${height}">` +
-    `<div xmlns="${XHTML_NS}" style="width:${cssWidth}px;height:${cssHeight}px;${CARET_VAR}:${caret};` +
-    `transform:scale(${width / cssWidth},${height / cssHeight});transform-origin:0 0">` +
+    `<div xmlns="${XHTML_NS}" style="width:${cssWidth}px;height:${cssHeight}px;${CARET_VAR}:`;
+  const tail =
+    `;transform:scale(${width / cssWidth},${height / cssHeight});transform-origin:0 0">` +
     `<style>${css.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</style>${body}</div></foreignObject></svg>`;
-  const render = async (svg: string) => toBitmap(await decodeSvg(svg, width, height), width, height);
   const caret = ctx.sel.caretColor;
-  const svg = svgFor(caret ?? 'transparent');
-  const [bitmap, caretOff] = await Promise.all([render(svg), caret ? render(svgFor('transparent')) : null]);
+  const bitmap = await renderSvg(`${head}${caret ?? 'transparent'}${tail}`, width, height);
+  const caretOff = caret ? lazyRender(head, tail, width, height) : null;
   return { bitmap, caretOff, width, height, cssWidth, cssHeight };
 }
+
+// Module-level factory so the lazy closure retains only the SVG parts and size.
+const lazyRender = (head: string, tail: string, width: number, height: number) => () =>
+  renderSvg(`${head}transparent${tail}`, width, height);

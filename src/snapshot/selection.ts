@@ -6,7 +6,7 @@
 // Carets use `var(--hic-caret)`, so one serialized tree renders both blink
 // phases by changing the variable on the wrapper.
 
-import { computedStyle, hiddenBox, isElement, offsetTo, px, TEXT_LAYOUT_PROPS, XHTML_NS } from '../dom.js';
+import { computedStyle, hiddenBox, isElement, isTextInput, offsetTo, px, TEXT_LAYOUT_PROPS, XHTML_NS } from '../dom.js';
 
 /** The custom property carets are painted with. */
 export const CARET_VAR = '--hic-caret';
@@ -30,7 +30,7 @@ export function deepActiveElement(): Element | null {
 
 /** `el` when it's a text control with a selection (or caret) of its own. */
 export function textControl(el: Element | null): HTMLInputElement | HTMLTextAreaElement | null {
-  return (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) && el.selectionStart !== null ? el : null;
+  return isTextInput(el) && el.selectionStart !== null ? el : null;
 }
 
 /** The first range of the document selection. */
@@ -53,8 +53,7 @@ export function readSelection(): SelectionState {
   return state;
 }
 
-function caretColor(el: Element): string | null {
-  const cs = computedStyle(el);
+function caretColor(el: Element, cs = computedStyle(el)): string | null {
   const color = cs.caretColor === 'auto' ? cs.color : cs.caretColor;
   return /^(transparent|rgba\(.*,\s*0\))$/.test(color) ? null : color;
 }
@@ -161,7 +160,7 @@ export function controlOverlay(el: HTMLInputElement | HTMLTextAreaElement, root:
   const start = el.selectionStart ?? 0;
   const end = el.selectionEnd ?? start;
   const cs = computedStyle(el);
-  const color = start === end ? caretColor(el) : null;
+  const color = start === end ? caretColor(el, cs) : null;
   if (start === end && (!color || !document.hasFocus())) return '';
   const padL = px(cs.paddingLeft);
   const padT = px(cs.paddingTop);

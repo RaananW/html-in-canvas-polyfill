@@ -67,6 +67,7 @@ export function flushGeometry(): void {
 
 const sameMatrix = (a: DOMMatrixReadOnly, b: DOMMatrixReadOnly) => {
   if (a.is2D !== b.is2D) return false;
+  if (a.is2D) return a.a === b.a && a.b === b.b && a.c === b.c && a.d === b.d && a.e === b.e && a.f === b.f;
   const x = a.toFloat64Array();
   const y = b.toFloat64Array();
   return x.every((v, i) => v === y[i]);
@@ -197,7 +198,8 @@ export class Geometry {
       entry.authored = { position: cs.position, clipPath: cs.clipPath || 'none' };
     }
     const origin = this.#owner.contentOrigin();
-    const toHost = new DOMMatrix().translate(-origin.x, -origin.y);
+    const toHost = new DOMMatrix().translateSelf(-origin.x, -origin.y);
+    const zIndex = new Map(this.#stack.map((el, i) => [el, i + 1]));
     // Ancestors first: descendants compensate for their transforms.
     for (const el of reverseTreeOrder(this.#entries.keys()).reverse()) {
       const entry = this.#entries.get(el)!;
@@ -208,7 +210,7 @@ export class Geometry {
       const overlay = isFiniteMatrix(x) ? overlayTransform(x, lockedTransform(el)) : null;
       let css = 'pointer-events:none!important;';
       if (overlay) {
-        css = `${overlay}transform-origin:0 0!important;z-index:${this.#stack.indexOf(el) + 1}!important;`;
+        css = `${overlay}transform-origin:0 0!important;z-index:${zIndex.get(el)!}!important;`;
         // z-index needs a positioned box; relative with no offsets does not move it.
         if (entry.authored!.position === 'static') css += 'position:relative!important;inset:auto!important;';
         if (entry.clip) css += `clip-path:${cssClip(entry.clip)}!important;`;
@@ -236,7 +238,7 @@ export class Geometry {
     for (let n = composedParent(el); n && n !== host; n = composedParent(n)) {
       if (isElement(n)) ancestors.push(n);
     }
-    let chain = new DOMMatrix();
+    const chain = new DOMMatrix();
     for (const a of ancestors.reverse()) {
       const entry = this.#entries.get(a);
       let t: DOMMatrix | null;
@@ -248,10 +250,10 @@ export class Geometry {
       }
       if (!t) continue;
       const p = this.#offset(a);
-      chain = chain.translate(p.x, p.y).multiply(t).translate(-p.x, -p.y);
+      chain.translateSelf(p.x, p.y).multiplySelf(t).translateSelf(-p.x, -p.y);
     }
     const p = this.#offset(el);
-    return new DOMMatrix().translate(-p.x, -p.y).multiply(chain.inverse()).multiply(target);
+    return new DOMMatrix().translateSelf(-p.x, -p.y).multiplySelf(chain.invertSelf()).multiplySelf(target);
   }
 
   /** The element's layout position in host coordinates, ignoring transforms. */

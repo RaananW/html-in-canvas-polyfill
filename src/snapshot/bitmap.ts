@@ -4,6 +4,8 @@
 // intermediate canvas darkens shadows, so the direct path is preferred
 // wherever it is clean.
 
+import { scratch2d } from '../contexts/upload.js';
+
 export type BitmapPath = 'direct' | 'canvas';
 
 let pathPromise: Promise<BitmapPath> | null = null;
@@ -14,29 +16,24 @@ const PROBE_SVG =
   '<div xmlns="http://www.w3.org/1999/xhtml" style="width:1px;height:1px;background:#f00"></div>' +
   '</foreignObject></svg>';
 
-function drawToCanvas(source: CanvasImageSource, width: number, height: number): HTMLCanvasElement {
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  canvas.getContext('2d')!.drawImage(source, 0, 0, width, height);
-  return canvas;
-}
-
 function isClean(source: CanvasImageSource): boolean {
   try {
-    drawToCanvas(source, 1, 1).getContext('2d')!.getImageData(0, 0, 1, 1);
+    // Throwaway canvas so a tainted probe never taints the pooled scratch canvas.
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const ctx = canvas.getContext('2d')!;
+    ctx.drawImage(source, 0, 0, 1, 1);
+    ctx.getImageData(0, 0, 1, 1);
     return true;
   } catch {
     return false;
   }
 }
 
-/** Decodes an SVG string via a data URL (blob URLs taint the canvas in Chromium and WebKit). */
-export async function decodeSvg(svg: string, width: number, height: number): Promise<HTMLImageElement> {
+function decodeSvg(svg: string, width: number, height: number): Promise<HTMLImageElement> {
   const img = new Image(width, height);
   img.src = `data:image/svg+xml;charset=utf-8,${svg.replace(/[#%\r\n\t]/g, encodeURIComponent)}`;
-  await img.decode();
-  return img;
+  return img.decode().then(() => img);
 }
 
 async function detectPath(): Promise<BitmapPath> {
@@ -56,11 +53,9 @@ async function detectPath(): Promise<BitmapPath> {
 }
 
 function canvasBitmap(img: HTMLImageElement, width: number, height: number): Promise<ImageBitmap> {
-  return createImageBitmap(drawToCanvas(img, width, height));
-}
-
-export function bitmapPath(): Promise<BitmapPath> {
-  return (pathPromise ??= detectPath());
+  const [canvas, ctx] = scratch2d(width, height);
+  ctx.drawImage(img, 0, 0, width, height);
+  return createImageBitmap(canvas);
 }
 
 /** True when every path taints, so drawn snapshots make the canvas unreadable. */
@@ -68,6 +63,7 @@ export function snapshotsTaint(): boolean {
   return tainted;
 }
 
-export async function toBitmap(img: HTMLImageElement, width: number, height: number): Promise<ImageBitmap> {
-  return (await bitmapPath()) === 'direct' ? createImageBitmap(img) : canvasBitmap(img, width, height);
+export async function renderSvg(svg: string, width: number, height: number): Promise<ImageBitmap> {
+  const img = await decodeSvg(svg, width, height);
+  return (await (pathPromise ??= detectPath())) === 'direct' ? createImageBitmap(img) : canvasBitmap(img, width, height);
 }

@@ -28,7 +28,7 @@ export interface PageRules {
 }
 
 const STATE =
-  /:(?:has|hover|active|focus|focus-visible|focus-within|checked|indeterminate|placeholder-shown|valid|invalid|user-valid|user-invalid|in-range|out-of-range|target|target-within|open|closed|popover-open|modal|autofill|default|fullscreen|picture-in-picture|playing|paused|seeking|buffering|stalled|muted|volume-locked|state)(?![\w-])/;
+  /:(?:has|hover|active|focus(?:-(?:visible|within))?|checked|indeterminate|placeholder-shown|(?:user-)?(?:in)?valid|(?:in|out-of)-range|target(?:-within)?|(?:popover-)?open|closed|modal|autofill|default|fullscreen|picture-in-picture|playing|paused|seeking|buffering|stalled|muted|volume-locked|state)(?![\w-])/;
 // Pseudo-elements can't be matched with querySelectorAll; their originating element can.
 const PSEUDO_ELEMENT = /::?(?:before|after|first-line|first-letter)\b|::[\w-]+(?:\([^)]*\))?/g;
 // Shadow-tree selectors match across boundaries querySelectorAll doesn't see.
@@ -101,6 +101,8 @@ export function pageRules(doc: Document): PageRules | null {
   return out;
 }
 
+const EMPTY: Element[] = [];
+
 /** What each state selector matches in `el`, its subtree and its ancestors. */
 export function stateSignature(el: Element, rules = pageRules(el.ownerDocument)): Signature {
   if (!rules || el.shadowRoot) return null;
@@ -109,10 +111,12 @@ export function stateSignature(el: Element, rules = pageRules(el.ownerDocument))
   for (let n = el.parentElement; n; n = n.parentElement) ancestors.push(n);
   try {
     return rules.selectors.map((s) => {
-      const matched = ancestors.filter((a) => a.matches(s));
-      if (el.matches(s)) matched.push(el);
-      matched.push(...el.querySelectorAll(s));
-      return matched;
+      let matched: Element[] | null = null;
+      for (const a of ancestors) if (a.matches(s)) (matched ??= []).push(a);
+      if (el.matches(s)) (matched ??= []).push(el);
+      const inner = el.querySelectorAll(s);
+      if (inner.length > 0) (matched ??= []).push(...inner);
+      return matched ?? EMPTY;
     });
   } catch {
     return null;
@@ -132,11 +136,10 @@ export function changedMatches(a: Signature, b: Signature): Set<Element> | null 
   const changed = new Set<Element>();
   a.forEach((before, i) => {
     const after = b[i]!;
-    if (before.length === after.length && before.every((e, j) => e === after[j])) return;
+    if (before === after || (before.length === after.length && before.every((e, j) => e === after[j]))) return;
     const was = new Set(before);
-    const now = new Set(after);
-    for (const e of was) if (!now.has(e)) changed.add(e);
-    for (const e of now) if (!was.has(e)) changed.add(e);
+    for (const e of after) if (!was.delete(e)) changed.add(e);
+    for (const e of was) changed.add(e);
   });
   return changed;
 }
