@@ -1,0 +1,257 @@
+name: Release
+
+# Tag-driven automated release with npm Trusted Publishing (OIDC):
+#
+#   1. Bump `package.json` and update `CHANGELOG.md` on `main`.
+#   2. Push a matching `v<version>` tag (e.g. `v1.0.0`, `v1.1.0-beta.1`).
+#   3. `verify` and `browser` validate, test across all browsers, pack, and
+#      smoke-test the tarball.
+#   4. `publish` pauses for approval in the `npm-production` environment,
+#      publishes the exact verified tarball via OIDC (`--provenance`), and
+#      creates the GitHub Release.
+#
+# A manual `workflow_dispatch` defaults to `dry_run: true` to run all checks
+# and tarball smoke tests without publishing.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Validate, test, pack, and smoke-test tarball without publishing'
+        type: boolean
+        default: true
+      npm_tag:
+        description: 'Optional npm dist-tag override (defaults to latest, or prerelease id for x.y.z-tag.n)'
+        type: string
+        default: ''
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify & pack
+    runs-on: ubuntu-latest
+    outputs:
+      package_name: ${{ steps.meta.outputs.package_name }}
+      version: ${{ steps.meta.outputs.version }}
+      dist_tag: ${{ steps.meta.outputs.dist_tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      tarball: ${{ steps.pack.outputs.tarball }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Verify version and resolve npm dist-tag
+        id: meta
+        env:
+          INPUT_NPM_TAG: ${{ inputs.npm_tag }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const version = pkg.version;
+            if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)) {
+              throw new Error(`Invalid package.json version: ${version}`);
+            }
+            if (process.env.GITHUB_REF_TYPE === "tag") {
+              const expected = `v${version}`;
+              if (process.env.GITHUB_REF_NAME !== expected) {
+                throw new Error(`Tag ${process.env.GITHUB_REF_NAME} does not match package.json version ${version} (expected ${expected})`);
+              }
+            }
+            const preMatch = version.match(/-([0-9A-Za-z.-]+)/);
+            const isPre = Boolean(preMatch);
+            let distTag = (process.env.INPUT_NPM_TAG || "").trim();
+            if (distTag) {
+              if (!/^[a-zA-Z0-9._-]+$/.test(distTag) || /^v?\d/.test(distTag)) {
+                throw new Error(`Invalid npm dist-tag: ${distTag}`);
+              }
+            } else if (isPre) {
+              const id = preMatch[1].split(".")[0];
+              distTag = /^[a-zA-Z][a-zA-Z0-9-]*$/.test(id) ? id : "next";
+            } else {
+              distTag = "latest";
+            }
+            const out = process.env.GITHUB_OUTPUT;
+            fs.appendFileSync(out, `package_name=${pkg.name}\n`);
+            fs.appendFileSync(out, `version=${version}\n`);
+            fs.appendFileSync(out, `dist_tag=${distTag}\n`);
+            fs.appendFileSync(out, `prerelease=${isPre}\n`);
+            console.log(`Verified ${pkg.name}@${version} (dist-tag: ${distTag}, prerelease: ${isPre})`);
+          '
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm prepublishOnly
+
+      - name: Pack and smoke-test tarball outside workspace
+        id: pack
+        env:
+          PKG_NAME: ${{ steps.meta.outputs.package_name }}
+          PKG_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p .cache/release
+          pnpm pack --pack-destination "$PWD/.cache/release"
+          TGZ=$(ls "$PWD"/.cache/release/*.tgz)
+          echo "tarball=$(basename "$TGZ")" >> "$GITHUB_OUTPUT"
+
+          SMOKE_DIR=$(mktemp -d)
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          (cd "$SMOKE_DIR" && npm init -y >/dev/null && npm install --no-audit --no-fund "$TGZ")
+
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import fs from "node:fs";
+            import path from "node:path";
+
+            const pkgName = process.env.PKG_NAME;
+            const pkgVersion = process.env.PKG_VERSION;
+            const smokeRoot = process.argv[1];
+            const pkgDir = path.join(smokeRoot, "node_modules", pkgName);
+            const installedPkg = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8"));
+            assert.equal(installedPkg.version, pkgVersion);
+
+            for (const [subpath, target] of Object.entries(installedPkg.exports)) {
+              const files = typeof target === "string" ? [target] : Object.values(target);
+              for (const rel of files) {
+                const full = path.join(pkgDir, rel);
+                assert.ok(fs.existsSync(full), `Missing exported file for ${subpath}: ${rel}`);
+              }
+            }
+
+            const main = await import(path.join(pkgDir, "dist/index.js"));
+            assert.equal(main.VERSION, pkgVersion);
+            assert.equal(typeof main.install, "function");
+            assert.equal(typeof main.uninstall, "function");
+            assert.equal(typeof main.hasNativeSupport, "function");
+            assert.equal(typeof main.getStatus, "function");
+            await import(path.join(pkgDir, "dist/messaging.js"));
+            console.log(`Tarball smoke test passed for ${pkgName}@${pkgVersion}`);
+          ' "$SMOKE_DIR"
+
+      - name: Upload verified tarball
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-tarball
+          path: .cache/release/*.tgz
+          retention-days: 7
+          if-no-files-found: error
+
+  browser:
+    name: Browser (${{ matrix.project }})
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [chromium, webkit, firefox, native]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install --with-deps chromium ${{ (matrix.project == 'webkit' || matrix.project == 'firefox') && matrix.project || '' }}
+      - run: pnpm build
+      - run: pnpm exec playwright test --project=${{ matrix.project }}
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-playwright-${{ matrix.project }}
+          path: |
+            test-results/
+            playwright-report/
+          retention-days: 7
+
+  publish:
+    name: Publish to npm & GitHub
+    needs: [verify, browser]
+    if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+    runs-on: ubuntu-latest
+    environment: npm-production
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Download verified tarball
+        uses: actions/download-artifact@v7
+        with:
+          name: release-tarball
+          path: .cache/release
+
+      - name: Publish to npm
+        env:
+          PKG_NAME: ${{ needs.verify.outputs.package_name }}
+          PKG_VERSION: ${{ needs.verify.outputs.version }}
+          DIST_TAG: ${{ needs.verify.outputs.dist_tag }}
+          TARBALL: ${{ needs.verify.outputs.tarball }}
+          # Pure npm Trusted Publishing (OIDC) when NPM_TOKEN is unset; optional token fallback if set.
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          TGZ=".cache/release/${TARBALL}"
+          test -f "$TGZ"
+          STATUS=$(curl -sS -o /dev/null -w "%{http_code}" "https://registry.npmjs.org/${PKG_NAME}/${PKG_VERSION}")
+          if [ "$STATUS" = "200" ]; then
+            echo "${PKG_NAME}@${PKG_VERSION} is already published on npm; skipping."
+            exit 0
+          fi
+          AUTH_ARGS=()
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            AUTH_ARGS+=(--//registry.npmjs.org/:_authToken="$NPM_TOKEN")
+          fi
+          npm --version
+          npm publish "$TGZ" --access public --provenance --tag "$DIST_TAG" "${AUTH_ARGS[@]}"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PKG_VERSION: ${{ needs.verify.outputs.version }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          TAG="v${PKG_VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "GitHub Release ${TAG} already exists; skipping."
+            exit 0
+          fi
+          if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Tag ${TAG} does not exist yet; skipping GitHub Release creation."
+            exit 0
+          fi
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          node -e '
+            const fs = require("node:fs");
+            const ver = process.env.PKG_VERSION.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const md = fs.readFileSync("CHANGELOG.md", "utf8");
+            const re = new RegExp(`^## ${ver}\\b[^\\n]*\\n([\\s\\S]*?)(?=^## |(?![\\s\\S]))`, "m");
+            const m = md.match(re);
+            if (m && m[1].trim()) fs.writeFileSync(process.argv[1], m[1].trim() + "\n");
+          ' "$NOTES_FILE"
+          EXTRA_ARGS=()
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+          if [ -s "$NOTES_FILE" ]; then
+            gh release create "$TAG" --title "$TAG" --notes-file "$NOTES_FILE" "${EXTRA_ARGS[@]}"
+          else
+            gh release create "$TAG" --title "$TAG" --generate-notes "${EXTRA_ARGS[@]}"
+          fi

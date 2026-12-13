@@ -740,13 +740,14 @@ function childShims(host: HTMLElement): PropertyDescriptorMap {
   return shims;
 }
 
-const nativeParentElement = Object.getOwnPropertyDescriptor(Node.prototype, 'parentElement')!.get!;
+let nativeParentElement: (() => HTMLElement | null) | undefined;
 
 /** Auto mode: a relocated child still reports the canvas as its parent element. */
 function parentShim(canvas: HTMLCanvasElement, host: HTMLElement): PropertyDescriptor {
+  nativeParentElement ??= Object.getOwnPropertyDescriptor(Node.prototype, 'parentElement')!.get!;
   return {
     get(this: Node) {
-      const parent = nativeParentElement.call(this);
+      const parent = nativeParentElement!.call(this);
       return parent === host ? canvas : parent;
     },
     configurable: true,
