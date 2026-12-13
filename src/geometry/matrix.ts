@@ -60,14 +60,15 @@ export function gridToCanvas(
 }
 
 export function isFiniteMatrix(m: DOMMatrixReadOnly): boolean {
-  return Array.from(m.toFloat64Array()).every(Number.isFinite);
+  return m.toFloat64Array().every(Number.isFinite);
 }
+
+const cleanZero = (v: number) => (v === 0 ? 0 : v);
 
 /** A CSS `transform` value for `m`. */
 export function cssMatrix(m: DOMMatrixReadOnly): string {
-  const n = (v: number) => (Object.is(v, -0) ? 0 : v);
-  if (m.is2D) return `matrix(${[m.a, m.b, m.c, m.d, m.e, m.f].map(n).join(',')})`;
-  return `matrix3d(${Array.from(m.toFloat64Array()).map(n).join(',')})`;
+  if (m.is2D) return `matrix(${[m.a, m.b, m.c, m.d, m.e, m.f].map(cleanZero)})`;
+  return `matrix3d(${m.toFloat64Array().map(cleanZero)})`;
 }
 
 const px = (value: string | undefined, basis: number): number => {
@@ -143,8 +144,6 @@ export interface LockedTransform {
   scale?: DOMMatrix;
 }
 
-const fmt = (v: number) => String(Object.is(v, -0) ? 0 : v);
-
 /**
  * Declarations that give an element the full transform `x` (origin 0 0) when
  * the properties in `locked` cannot be overridden. The CSS transform is
@@ -182,7 +181,7 @@ export function overlayTransform(x: DOMMatrixReadOnly, locked: LockedTransform =
   const want = p.toFloat64Array();
   const got = new DOMMatrix().translate(p.e, p.f).rotate(angle).scale(sx, sy).toFloat64Array();
   if (!want.every((v, i) => Math.abs(v - got[i]!) <= 1e-6 * Math.max(1, Math.abs(v)))) return null;
-  return `translate:${fmt(p.e)}px ${fmt(p.f)}px!important;rotate:${fmt(angle)}deg!important;scale:${fmt(sx)} ${fmt(sy)}!important;`;
+  return `translate:${cleanZero(p.e)}px ${cleanZero(p.f)}px!important;rotate:${cleanZero(angle)}deg!important;scale:${cleanZero(sx)} ${cleanZero(sy)}!important;`;
 }
 
 /** `polygon()` for a clip rectangle in the element's border-box coordinates. */

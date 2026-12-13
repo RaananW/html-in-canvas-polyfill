@@ -1,4 +1,4 @@
-import { composedParent, computedStyle, isElement, reverseTreeOrder } from '../dom.js';
+import { composedParent, computedStyle, elementBoxSize, isElement, offsetTo, reverseTreeOrder } from '../dom.js';
 import {
   cssClip,
   isFiniteMatrix,
@@ -59,7 +59,7 @@ export function flushGeometry(): void {
   if (flushing || pending.size === 0) return;
   flushing = true;
   try {
-    for (const geometry of Array.from(pending)) geometry.flush();
+    for (const geometry of pending) geometry.flush();
   } finally {
     flushing = false;
   }
@@ -88,8 +88,7 @@ function lockedTransform(el: Element): LockedTransform {
   const locked = (name: (typeof LOCKABLE)[number]) => style.getPropertyPriority(name) === 'important';
   // The locked values win the cascade, so the computed style reads them.
   const cs = computedStyle(el);
-  const width = (el as HTMLElement).offsetWidth ?? 0;
-  const height = (el as HTMLElement).offsetHeight ?? 0;
+  const { width, height } = elementBoxSize(el);
   const result: LockedTransform = {};
   if (locked('transform-origin')) result.origin = originOf(cs.transformOrigin, width, height);
   if (locked('transform')) result.transform = cs.transform && cs.transform !== 'none' ? new DOMMatrix(cs.transform) : new DOMMatrix();
@@ -188,7 +187,7 @@ export class Geometry {
   flush(): void {
     pending.delete(this);
     this.#dirty = false;
-    for (const el of Array.from(this.#entries.keys())) {
+    for (const el of this.#entries.keys()) {
       if (!el.isConnected || !this.#owner.owns(el)) this.#drop(el);
     }
     if (this.#entries.size === 0) return;
@@ -223,7 +222,7 @@ export class Geometry {
 
   destroy(): void {
     pending.delete(this);
-    for (const el of Array.from(this.#entries.keys())) this.#drop(el);
+    for (const el of this.#entries.keys()) this.#drop(el);
   }
 
   /**
@@ -240,8 +239,13 @@ export class Geometry {
     let chain = new DOMMatrix();
     for (const a of ancestors.reverse()) {
       const entry = this.#entries.get(a);
-      const he = a as HTMLElement;
-      const t = entry ? entry.applied : localTransform(computedStyle(a), he.offsetWidth ?? 0, he.offsetHeight ?? 0);
+      let t: DOMMatrix | null;
+      if (entry) {
+        t = entry.applied;
+      } else {
+        const { width, height } = elementBoxSize(a);
+        t = localTransform(computedStyle(a), width, height);
+      }
       if (!t) continue;
       const p = this.#offset(a);
       chain = chain.translate(p.x, p.y).multiply(t).translate(-p.x, -p.y);
@@ -253,29 +257,18 @@ export class Geometry {
   /** The element's layout position in host coordinates, ignoring transforms. */
   #offset(el: Element): { x: number; y: number } {
     const host = this.#owner.host;
-    let x = 0;
-    let y = 0;
-    let n = el as HTMLElement | null;
     if (typeof (el as HTMLElement).offsetLeft === 'number') {
-      while (n && n !== host) {
-        x += n.offsetLeft;
-        y += n.offsetTop;
-        const parent = n.offsetParent as HTMLElement | null;
-        if (parent && parent !== host) {
-          x += parent.clientLeft;
-          y += parent.clientTop;
+      const o = offsetTo(el as HTMLElement, host);
+      if (o.reached) {
+        let { x, y } = o;
+        for (let a = composedParent(el); a && a !== host; a = composedParent(a)) {
+          if (isElement(a)) {
+            x -= a.scrollLeft;
+            y -= a.scrollTop;
+          }
         }
-        n = parent;
+        return { x, y };
       }
-    }
-    if (n === host) {
-      for (let a = composedParent(el); a && a !== host; a = composedParent(a)) {
-        if (isElement(a)) {
-          x -= a.scrollLeft;
-          y -= a.scrollTop;
-        }
-      }
-      return { x, y };
     }
     // No offset chain to the host (SVG, fixed positioning): use the rendered box.
     const r = el.getBoundingClientRect();

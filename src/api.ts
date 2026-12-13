@@ -3,14 +3,14 @@ import { notSource } from './contexts/draw.js';
 import { texElementSubImage2DWith } from './contexts/webgl.js';
 import { drawElementImageToTextureWith } from './contexts/webgpu.js';
 import { define, method, restoreAll } from './define.js';
-import { HOST_ATTR, invalidState, isElement } from './dom.js';
+import { elementBoxSize, HOST_ATTR, invalidState, isElement } from './dom.js';
 import { applyExtensions, pauseExtensions } from './extensions.js';
 import { createElementImage, ElementImage, elementImageRecord, imageRecordFor } from './element-image.js';
 import { linkPlaceholder, placeholderOf, queueOffscreenGeometry } from './geometry/offscreen.js';
 import { flushGeometry, type Geometry, geometryOf, type GeometryUpdate } from './geometry/state.js';
 import { autoCanvasOf, type CanvasState, nearestState } from './host/canvas-state.js';
 import { CanvasPaintEvent, ElementGeometryUpdateEvent } from './paint/event.js';
-import { getState, observeRoot, syncCanvas } from './runtime.js';
+import { getState, OBSERVE, observeRoot, syncCanvas } from './runtime.js';
 import type { SnapshotRecord } from './snapshot/record.js';
 
 /** An `on<type>` IDL event handler attribute. */
@@ -46,8 +46,8 @@ function sizeOf(canvas: HTMLCanvasElement, source: unknown): { width: number; he
     throw invalidState('The element is not a descendant of this <canvas>.');
   }
   const { scaleX, scaleY } = state.measure();
-  const el = source as HTMLElement;
-  return { width: (el.offsetWidth ?? 0) * scaleX, height: (el.offsetHeight ?? 0) * scaleY };
+  const { width, height } = elementBoxSize(source);
+  return { width: width * scaleX, height: height * scaleY };
 }
 
 function sourceElement(source: unknown): Element {
@@ -252,7 +252,7 @@ const GEOMETRY_PROPS = new Map(
 // The values are dropped at the end of the task, or as soon as the DOM changes.
 let authoredCache: Map<Element, Map<string, string>> | null = null;
 let domChanges: MutationObserver | undefined;
-const watchedDocs = new Set<Document>();
+const watchedRoots = new Set<Node>();
 
 function authoredValue(geometry: Geometry, element: Element, style: CSSStyleDeclaration, name: string): string {
   domChanges ??= new MutationObserver(() => {});
@@ -262,13 +262,14 @@ function authoredValue(geometry: Geometry, element: Element, style: CSSStyleDecl
     queueMicrotask(() => {
       authoredCache = null;
       domChanges!.disconnect();
-      watchedDocs.clear();
+      watchedRoots.clear();
     });
   }
-  const doc = element.ownerDocument;
-  if (!watchedDocs.has(doc)) {
-    watchedDocs.add(doc);
-    domChanges.observe(doc, { attributes: true, childList: true, characterData: true, subtree: true });
+  for (const target of [element.ownerDocument, element.getRootNode()]) {
+    if (!watchedRoots.has(target)) {
+      watchedRoots.add(target);
+      domChanges!.observe(target, OBSERVE);
+    }
   }
   let values = authoredCache.get(element);
   if (!values) {

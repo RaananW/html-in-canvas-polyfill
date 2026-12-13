@@ -8,7 +8,7 @@ export const gpuFail = (message: string): TypeError =>
 function extent(size: GPUExtent3D | undefined): [number | undefined, number | undefined] {
   if (size === undefined) return [undefined, undefined];
   if (Symbol.iterator in Object(size)) {
-    const [w, h = 1] = Array.from(size as Iterable<number>);
+    const [w, h = 1] = size as Iterable<number>;
     return [w, h];
   }
   const dict = size as GPUExtent3DDict;

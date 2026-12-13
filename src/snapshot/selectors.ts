@@ -10,6 +10,8 @@
 //
 // Ancestors are recorded too, because a drawable inherits from them.
 
+import { styleSheetsOf } from '../dom.js';
+
 /** Which elements each selector matched; null when the page can't be analysed. */
 export type Signature = Element[][] | null;
 
@@ -42,7 +44,7 @@ const sheets = new WeakMap<CSSStyleSheet, SheetEntry>();
 
 /** Adds what `rules` contribute to `out`; false when one can't be evaluated. */
 function collect(rules: CSSRuleList, out: PageRules, seen: Set<string>): boolean {
-  for (const rule of Array.from(rules)) {
+  for (const rule of rules) {
     if (rule instanceof CSSStyleRule) {
       const nested = (rule as CSSStyleRule & { cssRules?: CSSRuleList }).cssRules;
       if (nested && nested.length > 0 && STATE.test(rule.cssText)) return false;
@@ -102,28 +104,23 @@ function collectSheet(sheet: CSSStyleSheet, out: PageRules, seen: Set<string>): 
 export function pageRules(doc: Document): PageRules | null {
   const out: PageRules = { selectors: [], siblings: false, containers: false, key: '' };
   const seen = new Set<string>();
-  const all = [...Array.from(doc.styleSheets), ...(doc.adoptedStyleSheets ?? [])];
-  for (const sheet of all) {
-    // The polyfill's own sheet holds element geometry, which changes as
-    // elements are drawn; the snapshot reads those properties afresh anyway.
-    if ((sheet.ownerNode as Element | null)?.hasAttribute?.('data-hic-style')) continue;
-    if (!collectSheet(sheet as CSSStyleSheet, out, seen)) return null;
+  for (const sheet of styleSheetsOf(doc)) {
+    if (!collectSheet(sheet, out, seen)) return null;
   }
   return out;
 }
 
 /** What each state selector matches in `el`, its subtree and its ancestors. */
 export function stateSignature(el: Element, rules = pageRules(el.ownerDocument)): Signature {
-  if (!rules) return null;
-  const inside = el.querySelectorAll('*');
-  if (el.shadowRoot || Array.from(inside).some((e) => e.shadowRoot)) return null;
+  if (!rules || el.shadowRoot) return null;
+  for (const e of el.querySelectorAll('*')) if (e.shadowRoot) return null;
   const ancestors: Element[] = [];
   for (let n = el.parentElement; n; n = n.parentElement) ancestors.push(n);
   try {
     return rules.selectors.map((s) => {
       const matched = ancestors.filter((a) => a.matches(s));
       if (el.matches(s)) matched.push(el);
-      for (const e of Array.from(el.querySelectorAll(s))) matched.push(e);
+      matched.push(...el.querySelectorAll(s));
       return matched;
     });
   } catch {

@@ -134,3 +134,185 @@ test('the script build installs and reports status', async ({ page }) => {
   const { version } = JSON.parse(readFileSync('package.json', 'utf8')) as { version: string };
   expect(status).toEqual({ polyfilled: true, limitations: true, api: 'function', version });
 });
+
+test('SVG drawables report size, render, and inline <image href>', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    // Build a 10x10 red PNG blob URL so it only renders in the SVG data-URL snapshot if inlined.
+    const tmp = document.createElement('canvas');
+    tmp.width = tmp.height = 10;
+    const tctx = tmp.getContext('2d')!;
+    tctx.fillStyle = 'rgb(255, 0, 0)';
+    tctx.fillRect(0, 0, 10, 10);
+    const blob = await new Promise<Blob>((r) => tmp.toBlob((b) => r(b!), 'image/png'));
+    const blobUrl = URL.createObjectURL(blob);
+    try {
+      document.body.innerHTML = `
+        <canvas id="c" width="400" height="200" content="drawable" style="display:block;width:200px;height:100px">
+          <svg id="s" drawable width="60" height="40" style="display:block">
+            <rect width="60" height="40" fill="rgb(0, 128, 255)"/>
+            <image href="${blobUrl}" x="0" y="0" width="20" height="20"/>
+          </svg>
+        </canvas>`;
+      const c = document.getElementById('c') as HTMLCanvasElement;
+      const s = document.getElementById('s')!;
+      await new Promise((r) => c.addEventListener('paint', r, { once: true }));
+      const ctx = c.getContext('2d', { willReadFrequently: true })!;
+      ctx.drawElementImage(s, 0, 0);
+      const px = (x: number, y: number) => Array.from(ctx.getImageData(x, y, 1, 1).data);
+      return {
+        size: c.getElementImageDefaultSize(s),
+        imagePixel: px(20, 20),
+        rectPixel: px(80, 40),
+      };
+    } finally {
+      URL.revokeObjectURL(blobUrl);
+    }
+  });
+  expect(result.size).toEqual({ width: 120, height: 80 });
+  expect(result.imagePixel).toEqual([255, 0, 0, 255]);
+  expect(result.rectPixel).toEqual([0, 128, 255, 255]);
+});
+
+test('clearing element geometry does not leave stale position/z-index in incremental cache', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    document.body.innerHTML = `
+      <canvas id="c" width="400" height="200" content="drawable" style="display:block;width:200px;height:100px">
+        <div id="wrap" style="width:40px;height:20px">
+          <div id="a" drawable style="isolation:auto;will-change:auto;width:40px;height:20px;background:rgb(0,0,255)">
+            <div style="position:relative;z-index:-1;width:40px;height:20px;background:rgb(255,0,0)"></div>
+            <span id="tick" style="display:none">0</span>
+          </div>
+        </div>
+      </canvas>`;
+    const c = document.getElementById('c') as HTMLCanvasElement;
+    const a = document.getElementById('a')!;
+    const tick = document.getElementById('tick')!;
+    const ctx = c.getContext('2d', { willReadFrequently: true })!;
+    const nextPaint = () => new Promise((r) => c.addEventListener('paint', r, { once: true }));
+    await nextPaint();
+    ctx.drawElementImage(a, 0, 0);
+    const initial = Array.from(ctx.getImageData(20, 20, 1, 1).data);
+    // Apply geometry (sets position:relative;z-index:1 -> stacking context -> z-index:-1 child paints above blue).
+    // Mutating #tick (not #a) keeps #a in incremental relayout() reuse mode.
+    c.updateElementGeometry(a, { canvasTransform: new DOMMatrix().translate(10, 0) });
+    await Promise.resolve();
+    tick.textContent = '1';
+    await nextPaint();
+    ctx.reset();
+    ctx.drawElementImage(a, 0, 0);
+    const withGeometry = Array.from(ctx.getImageData(20, 20, 1, 1).data);
+    // Clear geometry and trigger another incremental relayout of #a; stacking context must be gone.
+    c.clearElementGeometry(a);
+    await Promise.resolve();
+    tick.textContent = '2';
+    await nextPaint();
+    ctx.reset();
+    ctx.drawElementImage(a, 0, 0);
+    const afterClear = Array.from(ctx.getImageData(20, 20, 1, 1).data);
+    return { initial, withGeometry, afterClear };
+  });
+  expect(result.initial).toEqual([0, 0, 255, 255]);
+  expect(result.withGeometry).toEqual([255, 0, 0, 255]);
+  expect(result.afterClear).toEqual([0, 0, 255, 255]);
+});
+
+test('mirrors removal of lang and dir, cleans up removed auto-mode child shim and uninstall caches', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    document.body.innerHTML = `
+      <canvas id="c" lang="fr" dir="rtl" width="200" height="100" content="drawable" style="display:block;width:100px;height:50px">
+        <div id="a" drawable style="width:40px;height:20px;background:red"></div>
+      </canvas>`;
+    const c = document.getElementById('c') as HTMLCanvasElement;
+    const a = document.getElementById('a')!;
+    const nextPaint = () => new Promise((r) => c.addEventListener('paint', r, { once: true }));
+    await nextPaint();
+    const host = document.querySelector('[data-hic-host]') as HTMLElement;
+    const initial = { lang: host.getAttribute('lang'), dir: host.getAttribute('dir') };
+    c.removeAttribute('lang');
+    c.removeAttribute('dir');
+    await nextPaint();
+    const afterRemoveAttrs = { lang: host.getAttribute('lang'), dir: host.getAttribute('dir') };
+
+    // Removing a child from an auto-mode host removes its own parentElement shim.
+    const box = document.createElement('div');
+    document.body.append(box);
+    box.append(a);
+    await new Promise(requestAnimationFrame);
+    const detached = {
+      parentIsBox: a.parentElement === box,
+      hasOwnShim: Object.prototype.hasOwnProperty.call(a, 'parentElement'),
+    };
+
+    const w = window as unknown as { __polyfill: { uninstall(): void } };
+    w.__polyfill.uninstall();
+    const leftoverSandboxes = document.querySelectorAll('iframe[aria-hidden="true"]').length;
+    return { initial, afterRemoveAttrs, detached, leftoverSandboxes };
+  });
+  expect(result.initial).toEqual({ lang: 'fr', dir: 'rtl' });
+  expect(result.afterRemoveAttrs).toEqual({ lang: null, dir: null });
+  expect(result.detached).toEqual({ parentIsBox: true, hasOwnShim: false });
+  expect(result.leftoverSandboxes).toBe(0);
+});
+
+test('scans adoptedStyleSheets and invalidates shadow-root authored getComputedStyle in the same task', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    const hostEl = document.createElement('div');
+    document.body.append(hostEl);
+    const shadow = hostEl.attachShadow({ mode: 'open' });
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync('input::placeholder { color: rgb(255, 0, 0); opacity: 1 }');
+    shadow.adoptedStyleSheets = [sheet];
+    shadow.innerHTML = `
+      <canvas id="c" width="200" height="100" content="drawable" style="display:block;width:100px;height:50px">
+        <div id="a" drawable style="z-index:2;width:80px;height:30px;background:white">
+          <input id="i" placeholder="MMMM" style="width:80px;height:30px;border:0;padding:0;font:20px sans-serif;background:white">
+        </div>
+      </canvas>`;
+    const c = shadow.getElementById('c') as HTMLCanvasElement;
+    const a = shadow.getElementById('a') as HTMLElement;
+    await new Promise((r) => c.addEventListener('paint', r, { once: true }));
+    const ctx = c.getContext('2d', { willReadFrequently: true })!;
+    ctx.drawElementImage(a, 0, 0);
+    const data = ctx.getImageData(0, 0, 160, 60).data;
+    let sawRedPlaceholder = false;
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i]! > 200 && data[i + 1]! < 80 && data[i + 2]! < 80 && data[i + 3]! > 200) {
+        sawRedPlaceholder = true;
+        break;
+      }
+    }
+
+    // Same-task authored style cache invalidation inside a ShadowRoot.
+    c.updateElementGeometry(a, { canvasTransform: new DOMMatrix().translate(20, 0) });
+    await Promise.resolve();
+    const before = getComputedStyle(a).zIndex;
+    a.style.zIndex = '5';
+    const after = getComputedStyle(a).zIndex;
+    return { sawRedPlaceholder, before, after };
+  });
+  expect(result).toEqual({ sawRedPlaceholder: true, before: '2', after: '5' });
+});
+
+test('stops caret blink timer when the focused drawable is removed', async ({ page }) => {
+  const paintsAfterRemove = await page.evaluate(async () => {
+    document.body.innerHTML = `
+      <canvas id="c" width="200" height="100" content="drawable" style="display:block;width:100px;height:50px">
+        <div id="keep" drawable style="width:20px;height:20px;background:blue"></div>
+        <input id="ed" drawable value="hi" style="width:60px;height:20px">
+      </canvas>`;
+    const c = document.getElementById('c') as HTMLCanvasElement;
+    const ed = document.getElementById('ed') as HTMLInputElement;
+    const nextPaint = () => new Promise((r) => c.addEventListener('paint', r, { once: true }));
+    await nextPaint();
+    ed.focus();
+    await nextPaint();
+    ed.remove();
+    await nextPaint();
+    let count = 0;
+    c.addEventListener('paint', () => count++);
+    // Wait longer than two 500ms blink half-periods.
+    await new Promise((r) => setTimeout(r, 1200));
+    return count;
+  });
+  expect(paintsAfterRemove).toBe(0);
+});

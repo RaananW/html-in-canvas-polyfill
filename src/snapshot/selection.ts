@@ -6,9 +6,7 @@
 // Carets use `var(--hic-caret)`, so one serialized tree renders both blink
 // phases by changing the variable on the wrapper.
 
-import { computedStyle } from '../dom.js';
-
-const XHTML_NS = 'http://www.w3.org/1999/xhtml';
+import { computedStyle, hiddenBox, isElement, offsetTo, px, XHTML_NS } from '../dom.js';
 
 /** The custom property carets are painted with. */
 export const CARET_VAR = '--hic-caret';
@@ -72,15 +70,15 @@ function caretSpan(parent: Element, state: SelectionState): Node | null {
 }
 
 /** The `::selection` background of `el`, or the UA default. */
-function highlight(el: Element): string {
-  const bg = computedStyle(el, '::selection').backgroundColor;
+function highlight(el: Element, cs = computedStyle(el, '::selection')): string {
+  const bg = cs.backgroundColor;
   return bg === 'rgba(0, 0, 0, 0)' || bg === 'transparent' ? 'Highlight' : bg;
 }
 
 /** The highlight style for selected text in `parent`: `::selection` colors, or the UA default. */
 function selectionStyle(parent: Element): string {
-  const color = computedStyle(parent, '::selection').color;
-  return `background-color:${highlight(parent)}${color !== computedStyle(parent).color ? `;color:${color}` : ''}`;
+  const sel = computedStyle(parent, '::selection');
+  return `background-color:${highlight(parent, sel)}${sel.color !== computedStyle(parent).color ? `;color:${sel.color}` : ''}`;
 }
 
 /**
@@ -139,11 +137,7 @@ let mirrorRoot: ShadowRoot | null = null;
 /** A detached-from-observers place to measure text with the document's fonts. */
 function mirrorHost(): ShadowRoot {
   if (!mirrorRoot?.host.isConnected) {
-    const host = document.createElement('div');
-    host.setAttribute('aria-hidden', 'true');
-    host.style.cssText = 'position:fixed;left:-10000px;top:0;width:0;height:0;visibility:hidden;pointer-events:none';
-    document.documentElement.appendChild(host);
-    mirrorRoot = host.attachShadow({ mode: 'closed' });
+    mirrorRoot = hiddenBox('div', 'width:0;height:0;pointer-events:none').attachShadow({ mode: 'closed' });
   }
   return mirrorRoot;
 }
@@ -153,32 +147,14 @@ export function resetSelectionCaches(): void {
   mirrorRoot = null;
 }
 
-function parentOf(node: Node): Element | null {
-  return node.parentNode instanceof Element ? node.parentNode : null;
-}
-
 /** Layout offset of `el`'s border box from `root`'s, ignoring transforms, after scrolling. */
 function offsetIn(el: HTMLElement, root: Element): { x: number; y: number } {
-  const page = (n: HTMLElement | null) => {
-    let x = 0;
-    let y = 0;
-    for (; n; n = n.offsetParent as HTMLElement | null) {
-      x += n.offsetLeft;
-      y += n.offsetTop;
-      const p = n.offsetParent;
-      if (p) {
-        x += p.clientLeft;
-        y += p.clientTop;
-      }
-    }
-    return { x, y };
-  };
-  const a = page(el);
-  const b = page(root as HTMLElement);
+  const a = offsetTo(el);
+  const b = offsetTo(root as HTMLElement);
   let x = a.x - b.x;
   let y = a.y - b.y;
   // `parentNode`: relocated canvas children report the canvas as `parentElement`.
-  for (let n = parentOf(el); n; n = parentOf(n)) {
+  for (let n = el.parentNode; isElement(n); n = n.parentNode) {
     x -= n.scrollLeft;
     y -= n.scrollTop;
     if (n === root) break;
@@ -196,13 +172,12 @@ export function controlOverlay(el: HTMLInputElement | HTMLTextAreaElement, root:
   const cs = computedStyle(el);
   const color = start === end ? caretColor(el) : null;
   if (start === end && (!color || !document.hasFocus())) return '';
-  const px = (name: string) => parseFloat(cs.getPropertyValue(name)) || 0;
-  const padL = px('padding-left');
-  const padT = px('padding-top');
-  const padR = px('padding-right');
-  const padB = px('padding-bottom');
-  const borderL = px('border-left-width');
-  const borderT = px('border-top-width');
+  const padL = px(cs.paddingLeft);
+  const padT = px(cs.paddingTop);
+  const padR = px(cs.paddingRight);
+  const padB = px(cs.paddingBottom);
+  const borderL = px(cs.borderLeftWidth);
+  const borderT = px(cs.borderTopWidth);
   // The padding box. Firefox measures a text input's client box at its
   // content box (clientLeft includes the padding).
   const boxW = el.clientWidth + (el.clientLeft > borderL ? padL + padR : 0);
@@ -229,7 +204,7 @@ export function controlOverlay(el: HTMLInputElement | HTMLTextAreaElement, root:
   const rects = (from: number, to: number) => {
     range.setStart(text, index(from));
     range.setEnd(text, index(to));
-    return Array.from(range.getClientRects()).filter((r) => r.height > 0);
+    return [...range.getClientRects()].filter((r) => r.height > 0);
   };
   // Single-line controls center their line vertically and scroll horizontally;
   // textareas are drawn unscrolled.

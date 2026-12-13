@@ -1,4 +1,4 @@
-import { composedParent, computedStyle, HOST_ATTR, isElement, reverseTreeOrder } from '../dom.js';
+import { composedParent, computedStyle, HOST_ATTR, isElement, px, reverseTreeOrder } from '../dom.js';
 import { Geometry } from '../geometry/state.js';
 import { CanvasPaintEvent } from '../paint/event.js';
 import { SnapshotRecord } from '../snapshot/record.js';
@@ -18,6 +18,22 @@ const INHERITED_FROM_CANVAS = [
   'text-align', 'text-indent', 'text-transform', 'text-shadow', 'white-space', 'direction',
   'writing-mode', 'visibility', 'cursor', 'color-scheme', 'accent-color', 'caret-color',
   '-webkit-font-smoothing',
+];
+
+/** Static layout styles keeping the invisible host aligned over the canvas content box. */
+const HOST_STATIC: ReadonlyArray<[string, string]> = [
+  ['box-sizing', 'content-box'],
+  ['margin', '0px'],
+  ['padding', '0px'],
+  ['border', 'none'],
+  // Invisible but still hit-tested. `filter`, not `opacity: 0`: natively the
+  // children are visible to `checkVisibility({ opacityProperty: true })`,
+  // and an `opacity: 0` ancestor would make every one of them report hidden.
+  ['filter', 'opacity(0)'],
+  ['pointer-events', 'none'],
+  ['overflow', 'clip'],
+  ['display', 'block'],
+  ['transform', 'none'],
 ];
 
 /** Native caret blink half-period. */
@@ -95,7 +111,7 @@ export class CanvasState {
   readonly #styleChanges = new Map<Element, Set<Element> | 'all'>();
   /** Per drawable, what its last snapshot reused, still to re-check in idle time. */
   readonly #recheck = new Map<Element, Array<[Element, string | null]>>();
-  #recheckScheduled = false;
+  #cancelRecheck: (() => void) | null = null;
   /** Per drawable, the query containers it and its ancestors had at its last snapshot. */
   readonly #queryContainers = new WeakMap<Element, Element[]>();
   /** Main-thread milliseconds the last capture of each drawable took, and when it ended. */
@@ -105,12 +121,17 @@ export class CanvasState {
   #paintRequested = false;
   #structureChanged = true;
   readonly #resizeObserver: ResizeObserver;
-  readonly #listeners: Array<[string, EventListener]> = [];
-  readonly #onSelectionChange: () => void;
+  readonly #abort = new AbortController();
   /** Drawables in the last selection, which need a redraw when it moves. */
-  #selected = new Set<Element>();
+  readonly #selected = new Set<Element>();
   /** Committed records whose caret blink phase flipped since the last paint. */
   readonly #blinked = new Set<Element>();
+  /** Per-drawable collections cleared when a drawable is removed or the host is destroyed. */
+  readonly #stores: ReadonlyArray<{ delete(el: Element): unknown; clear(): void }> = [
+    this.#observed, this.snapshots, this.#ready, this.#readyBatch, this.#animating,
+    this.#captureCost, this.#styleChanges, this.#recheck, this.#dirty, this.#redo,
+    this.#hoverChecks, this.#selected, this.#blinked,
+  ];
   #blinkTimer: ReturnType<typeof setInterval> | undefined;
   readonly geometry: Geometry;
   #scaleX = 1;
@@ -153,22 +174,27 @@ export class CanvasState {
         const previous = sizes.get(entry.target);
         sizes.set(entry.target, size);
         if (previous === undefined || previous === size) continue;
-        if (entry.target === this.canvas) this.#allDirty = true;
+        if (entry.target === this.canvas) this.#invalidateAll();
         else this.#markWithAncestors(entry.target);
       }
       this.#callbacks.schedule();
     });
     this.#resizeObserver.observe(canvas);
 
+    const opts = { capture: true, signal: this.#abort.signal };
+    const on = (types: string[], fn: EventListener) => {
+      for (const type of types) this.host.addEventListener(type, fn, opts);
+    };
     const markTarget = (e: Event) => {
       if (isElement(e.target)) this.markNode(e.target);
     };
     // An animation's target has new styles when it starts, and again when it
     // ends (getAnimations no longer lists it then).
     const animationStart = (e: Event) => {
-      const d = isElement(e.target) ? this.#drawableFor(e.target) : null;
+      if (!isElement(e.target)) return;
+      const d = this.#drawableFor(e.target);
       if (d) this.#animating.add(d);
-      if (isElement(e.target)) this.markStyle(e.target);
+      this.markStyle(e.target);
       this.#callbacks.schedule();
     };
     const animationEnd = (e: Event) => {
@@ -178,32 +204,18 @@ export class CanvasState {
     };
     // :hover, :active and :focus-within also match the target's ancestors,
     // which may be enclosing drawables.
-    const markChain = (e: Event) => {
+    const markInto = (into: Set<Element>): EventListener => (e) => {
       if (!isElement(e.target)) return;
-      this.#markWithAncestors(e.target);
+      this.#markWithAncestors(e.target, into);
       this.#callbacks.schedule();
     };
-    for (const type of ['input', 'change', 'scroll', 'load', 'error', 'toggle']) {
-      this.#listeners.push([type, markTarget]);
-    }
-    for (const type of ['focusin', 'focusout', 'pointerdown', 'pointerup', 'pointercancel']) {
-      this.#listeners.push([type, markChain]);
-    }
+    on(['input', 'change', 'scroll', 'load', 'error', 'toggle'], markTarget);
+    on(['focusin', 'focusout', 'pointerdown', 'pointerup', 'pointercancel'], markInto(this.#dirty));
     // Most pointer moves change no :hover match; those are checked on the next tick.
-    const checkHover = (e: Event) => {
-      if (!isElement(e.target)) return;
-      for (let n: Node | null = e.target; n && n !== this.host; n = composedParent(n)) {
-        if (isElement(n) && this.isDrawable(n)) this.#hoverChecks.add(n);
-      }
-      this.#callbacks.schedule();
-    };
-    for (const type of ['pointerover', 'pointerout']) this.#listeners.push([type, checkHover]);
-    for (const type of ['animationstart', 'transitionrun', 'animationend', 'transitionend', 'animationcancel', 'transitioncancel']) {
-      this.#listeners.push([type, type.endsWith('start') || type.endsWith('run') ? animationStart : animationEnd]);
-    }
-    for (const [type, fn] of this.#listeners) this.host.addEventListener(type, fn, true);
-    this.#onSelectionChange = () => this.#selectionChanged();
-    canvas.ownerDocument.addEventListener('selectionchange', this.#onSelectionChange, true);
+    on(['pointerover', 'pointerout'], markInto(this.#hoverChecks));
+    on(['animationstart', 'transitionrun'], animationStart);
+    on(['animationend', 'transitionend', 'animationcancel', 'transitioncancel'], animationEnd);
+    canvas.ownerDocument.addEventListener('selectionchange', () => this.#selectionChanged(), opts);
 
     this.#layoutHost();
     this.#callbacks.schedule();
@@ -251,7 +263,7 @@ export class CanvasState {
   #drawables(): Element[] {
     const found: Element[] = [];
     const visit = (root: ParentNode) => {
-      for (const el of Array.from(root.querySelectorAll('*'))) {
+      for (const el of root.querySelectorAll('*')) {
         if (this.isDrawable(el) && nearestState(el) === this) found.push(el);
         if (el.shadowRoot) visit(el.shadowRoot);
       }
@@ -273,9 +285,9 @@ export class CanvasState {
     for (const d of this.#observed) if (el.contains(d)) this.#dirty.add(d);
   }
 
-  #markWithAncestors(el: Element): void {
+  #markWithAncestors(el: Element, into = this.#dirty): void {
     for (let n: Node | null = el; n && n !== this.host; n = composedParent(n)) {
-      if (isElement(n) && this.isDrawable(n)) this.#dirty.add(n);
+      if (isElement(n) && this.isDrawable(n)) into.add(n);
     }
   }
 
@@ -296,8 +308,11 @@ export class CanvasState {
       if (d) now.add(d);
     }
     for (const d of this.#selected) this.#dirty.add(d);
-    for (const d of now) this.#dirty.add(d);
-    this.#selected = now;
+    this.#selected.clear();
+    for (const d of now) {
+      this.#dirty.add(d);
+      this.#selected.add(d);
+    }
     if (this.#dirty.size > 0) this.#callbacks.schedule();
   }
 
@@ -317,9 +332,13 @@ export class CanvasState {
     }, CARET_BLINK_MS);
   }
 
-  markAll(): void {
+  #invalidateAll(): void {
     this.#allDirty = true;
     for (const d of this.#observed) this.#styleChanges.set(d, 'all');
+  }
+
+  markAll(): void {
+    this.#invalidateAll();
     this.#callbacks.schedule();
   }
 
@@ -358,7 +377,6 @@ export class CanvasState {
   /** The canvas content box in CSS pixels and the CSS-to-grid scale. */
   measure(cs = computedStyle(this.canvas)) {
     const canvas = this.canvas;
-    const px = (v: string) => parseFloat(v) || 0;
     const padL = px(cs.paddingLeft);
     const padT = px(cs.paddingTop);
     const width = Math.max(0, canvas.clientWidth - padL - px(cs.paddingRight));
@@ -374,7 +392,7 @@ export class CanvasState {
     const cs = computedStyle(canvas);
     const { padL, padT, width, height, scaleX, scaleY } = this.measure(cs);
     if (scaleX !== this.#scaleX || scaleY !== this.#scaleY || width !== this.contentWidth || height !== this.contentHeight) {
-      this.#allDirty = true;
+      this.#invalidateAll();
     }
     this.#scaleX = scaleX;
     this.#scaleY = scaleY;
@@ -395,18 +413,7 @@ export class CanvasState {
     set('position', position);
     set('width', `${width}px`);
     set('height', `${height}px`);
-    set('box-sizing', 'content-box');
-    set('margin', '0px');
-    set('padding', '0px');
-    set('border', 'none');
-    // Invisible but still hit-tested. `filter`, not `opacity: 0`: natively the
-    // children are visible to `checkVisibility({ opacityProperty: true })`,
-    // and an `opacity: 0` ancestor would make every one of them report hidden.
-    set('filter', 'opacity(0)');
-    set('pointer-events', 'none');
-    set('overflow', 'clip');
-    set('display', 'block');
-    set('transform', 'none');
+    for (const [k, v] of HOST_STATIC) set(k, v);
     // Stay above the canvas so drawn elements with geometry receive hits.
     set('z-index', cs.position !== 'static' && cs.zIndex !== 'auto' ? cs.zIndex : 'auto');
     // `inherit` keeps values such as a unitless line-height, which computed
@@ -417,17 +424,18 @@ export class CanvasState {
       const value = cs.getPropertyValue(name);
       if (value) set(name, ps?.getPropertyValue(name) === value ? 'inherit' : value, false);
     }
-    // Mirrored classes keep descendant selectors such as `.chart .label`
-    // matching the moved children; the important styles above keep the box.
-    if (this.mode === 'auto') {
-      const classes = canvas.getAttribute('class');
-      if (this.host.getAttribute('class') !== classes) {
-        if (classes === null) this.host.removeAttribute('class');
-        else this.host.setAttribute('class', classes);
+    // Mirrored attributes keep descendant selectors (`.chart .label`) and
+    // language/direction matching the moved children; the important styles above keep the box.
+    const mirror = (attr: string) => {
+      const value = canvas.getAttribute(attr);
+      if (this.host.getAttribute(attr) !== value) {
+        if (value === null) this.host.removeAttribute(attr);
+        else this.host.setAttribute(attr, value);
       }
-    }
-    if (canvas.lang && this.host.lang !== canvas.lang) this.host.lang = canvas.lang;
-    if (canvas.dir && this.host.dir !== canvas.dir) this.host.dir = canvas.dir;
+    };
+    if (this.mode === 'auto') mirror('class');
+    mirror('lang');
+    mirror('dir');
 
     // Move the host by the difference between where it is and where the
     // canvas content box is. This works for any offset parent.
@@ -435,8 +443,8 @@ export class CanvasState {
     set('top', `${this.#hostTop}px`);
     const cr = canvas.getBoundingClientRect();
     const hr = this.host.getBoundingClientRect();
-    const dx = cr.left + canvas.clientLeft + padL - hr.left;
-    const dy = cr.top + canvas.clientTop + padT - hr.top;
+    const dx = cr.left + this.contentLeft - hr.left;
+    const dy = cr.top + this.contentTop - hr.top;
     if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
       this.#hostLeft += dx;
       this.#hostTop += dy;
@@ -447,20 +455,19 @@ export class CanvasState {
 
   #syncStructure(): void {
     const current = new Set(this.#drawables());
+    let caretRemoved = false;
     for (const el of this.#observed) {
       if (!current.has(el)) {
         this.#resizeObserver.unobserve(el);
-        this.#observed.delete(el);
-        this.snapshots.get(el)?.release();
-        this.snapshots.delete(el);
+        const snap = this.snapshots.get(el);
+        if (snap?.caretOff) caretRemoved = true;
+        snap?.release();
         this.#ready.get(el)?.release();
-        this.#ready.delete(el);
-        this.#readyBatch.delete(el);
-        this.#animating.delete(el);
-        this.#captureCost.delete(el);
+        for (const c of this.#stores) c.delete(el);
         this.geometry.clear(el);
       }
     }
+    if (caretRemoved) this.#restartBlink();
     for (const el of current) {
       if (!this.#observed.has(el)) {
         this.#observed.add(el);
@@ -610,7 +617,7 @@ export class CanvasState {
     for (const r of roots) {
       if (r !== el && !el.contains(r)) continue;
       fresh.add(r);
-      for (const e of Array.from(r.querySelectorAll('*'))) fresh.add(e);
+      for (const e of r.querySelectorAll('*')) fresh.add(e);
     }
     return (e) => fresh.has(e);
   }
@@ -624,11 +631,22 @@ export class CanvasState {
   #scheduleRecheck(el: Element, reused: Array<[Element, string | null]>): void {
     if (reused.length === 0) this.#recheck.delete(el);
     else this.#recheck.set(el, [...reused]);
-    if (this.#recheck.size === 0 || this.#recheckScheduled) return;
-    this.#recheckScheduled = true;
-    const idle = (globalThis as { requestIdleCallback?: (fn: () => void, opts: { timeout: number }) => number }).requestIdleCallback;
-    const later = (fn: () => void) => (idle ? idle(fn, { timeout: 1000 }) : setTimeout(fn, 50));
+    if (this.#recheck.size === 0 || this.#cancelRecheck) return;
+    const { requestIdleCallback: ric, cancelIdleCallback: cic } = globalThis as {
+      requestIdleCallback?: (fn: () => void, opts: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    const later = (fn: () => void) => {
+      if (ric) {
+        const id = ric(fn, { timeout: 1000 });
+        this.#cancelRecheck = () => cic?.(id);
+      } else {
+        const id = setTimeout(fn, 50);
+        this.#cancelRecheck = () => clearTimeout(id);
+      }
+    };
     const slice = () => {
+      this.#cancelRecheck = null;
       const end = performance.now() + RECHECK_SLICE_MS;
       for (const [drawable, list] of this.#recheck) {
         if (!this.#observed.has(drawable)) {
@@ -649,7 +667,6 @@ export class CanvasState {
         if (performance.now() >= end) break;
       }
       if (this.#recheck.size > 0) later(slice);
-      else this.#recheckScheduled = false;
     };
     later(slice);
   }
@@ -685,15 +702,12 @@ export class CanvasState {
     this.geometry.destroy();
     this.#resizeObserver.disconnect();
     clearInterval(this.#blinkTimer);
-    this.canvas.ownerDocument.removeEventListener('selectionchange', this.#onSelectionChange, true);
-    for (const [type, fn] of this.#listeners) this.host.removeEventListener(type, fn, true);
+    this.#cancelRecheck?.();
+    this.#cancelRecheck = null;
+    this.#abort.abort();
     for (const record of this.snapshots.values()) record.release();
     for (const record of this.#ready.values()) record.release();
-    this.snapshots.clear();
-    this.#ready.clear();
-    this.#readyBatch.clear();
-    this.#observed.clear();
-    this.#captureCost.clear();
+    for (const c of this.#stores) c.clear();
     hostStates.delete(this.host);
     if (this.mode === 'auto') {
       for (const name of CHILD_SHIMS) delete (this.canvas as unknown as Record<string, unknown>)[name];

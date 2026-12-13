@@ -1,7 +1,8 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { restoreAll } from '../../src/define';
 import { createElementImage, ElementImage, elementImageRecord } from '../../src/element-image';
 import { SnapshotRecord } from '../../src/snapshot/record';
-import { encode, type Envelope, MARKER, reviveMessage, sendWith } from '../../src/transfer';
+import { encode, type Envelope, MARKER, patchMessaging, reviveMessage, sendWith } from '../../src/transfer';
 
 // happy-dom's ImageBitmap can't be constructed; envelopes only accept ImageBitmaps.
 type FakeBitmap = ImageBitmap & { close: ReturnType<typeof vi.fn> };
@@ -231,5 +232,20 @@ describe('sendWith', () => {
     });
     expect(() => sendWith(post)(img, [img])).toThrow('nope');
     expect(img.width).toBe(100);
+  });
+});
+
+describe('structuredClone with one-shot transfer iterables', () => {
+  afterEach(() => restoreAll());
+
+  it('preserves transfers from a generator when no ElementImage is present', () => {
+    patchMessaging();
+    const buf = new ArrayBuffer(8);
+    function* gen() {
+      yield buf;
+    }
+    const cloned = structuredClone({ buf }, { transfer: gen() as unknown as Transferable[] });
+    expect(cloned.buf.byteLength).toBe(8);
+    expect(buf.byteLength).toBe(0);
   });
 });

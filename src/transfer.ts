@@ -160,7 +160,7 @@ export function sendWith(post: Post): Post {
     const option = rest[at];
     const sequence = iterable(option) ? option : (option as { transfer?: unknown } | undefined)?.transfer;
     if (!iterable(sequence)) return post.call(this, message, ...rest);
-    const list = Array.from(sequence);
+    const list = [...sequence];
     const encoded = encode(message, list);
     // A one-shot iterator has been read, so only an array can be passed on as it was.
     if (!encoded && Array.isArray(sequence)) return post.call(this, message, ...rest);
@@ -176,8 +176,10 @@ export function sendWith(post: Post): Post {
 function cloneWith(clone: typeof structuredClone): typeof structuredClone {
   return function <T>(value: T, options?: StructuredSerializeOptions): T {
     const sequence = options?.transfer;
-    const encoded = iterable(sequence) ? encode(value, Array.from(sequence)) : null;
-    if (!encoded) return clone(value, options);
+    if (!iterable(sequence)) return clone(value, options);
+    const list = [...sequence];
+    const encoded = encode(value, list);
+    if (!encoded) return clone(value, Array.isArray(sequence) ? options : { ...options, transfer: list as Transferable[] });
     const result = clone(encoded.message, { ...options, transfer: encoded.transfer as Transferable[] });
     encoded.images.forEach((image) => image.close());
     return reviveMessage(result) as T;
@@ -189,7 +191,7 @@ export function patchMessaging(): void {
   const g = globalThis as unknown as Record<string, unknown>;
   for (const name of ['Worker', 'MessagePort', 'ServiceWorker', 'Client']) {
     const proto = (g[name] as { prototype?: Record<string, unknown> } | undefined)?.prototype;
-    const post = proto && Object.getOwnPropertyDescriptor(proto, 'postMessage')?.value as Post | undefined;
+    const post = proto && (Object.getOwnPropertyDescriptor(proto, 'postMessage')?.value as Post | undefined);
     if (proto && typeof post === 'function') method(proto, 'postMessage', sendWith(post));
   }
   // Window's and a worker global's postMessage are own properties of the global.

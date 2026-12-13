@@ -69,6 +69,12 @@ export function isDirectCopy(record: SnapshotRecord, r: UploadRegion): boolean {
 
 let scratch: HTMLCanvasElement | OffscreenCanvas | undefined;
 
+export function resetUploadScratch(): void {
+  if (!scratch) return;
+  scratch.width = scratch.height = 0;
+  scratch = undefined;
+}
+
 /** Renders the region into a shared canvas of the destination size. Valid until the next call. */
 export function rasterize(record: SnapshotRecord, r: UploadRegion): HTMLCanvasElement | OffscreenCanvas {
   // Workers have no document.

@@ -1,5 +1,23 @@
 import { describe, expect, it } from 'vitest';
+import { elementBoxSize } from '../../src/dom';
 import { snapToUnit } from '../../src/snapshot/serializer';
+
+describe('elementBoxSize', () => {
+  it('computes border-box dimensions for SVG elements without offsetWidth', () => {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.style.cssText = 'width:40px;height:20px;padding:3px 5px;border:2px solid black;box-sizing:content-box';
+    document.body.append(svg);
+    try {
+      expect(elementBoxSize(svg)).toEqual({ width: 54, height: 30 });
+      svg.style.boxSizing = 'border-box';
+      expect(elementBoxSize(svg)).toEqual({ width: 40, height: 20 });
+      svg.style.display = 'none';
+      expect(elementBoxSize(svg)).toEqual({ width: 0, height: 0 });
+    } finally {
+      svg.remove();
+    }
+  });
+});
 
 describe('snapToUnit', () => {
   it('restores a size rounded to six significant digits', () => {

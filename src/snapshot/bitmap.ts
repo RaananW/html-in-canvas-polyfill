@@ -14,24 +14,34 @@ const PROBE_SVG =
   '<div xmlns="http://www.w3.org/1999/xhtml" style="width:1px;height:1px;background:#f00"></div>' +
   '</foreignObject></svg>';
 
-function isClean(source: CanvasImageSource): boolean {
+function drawToCanvas(source: CanvasImageSource, width: number, height: number): HTMLCanvasElement {
   const canvas = document.createElement('canvas');
-  canvas.width = canvas.height = 1;
-  const ctx = canvas.getContext('2d')!;
-  ctx.drawImage(source, 0, 0);
+  canvas.width = width;
+  canvas.height = height;
+  canvas.getContext('2d')!.drawImage(source, 0, 0, width, height);
+  return canvas;
+}
+
+function isClean(source: CanvasImageSource): boolean {
   try {
-    ctx.getImageData(0, 0, 1, 1);
+    drawToCanvas(source, 1, 1).getContext('2d')!.getImageData(0, 0, 1, 1);
     return true;
   } catch {
     return false;
   }
 }
 
+/** Decodes an SVG string via a data URL (blob URLs taint the canvas in Chromium and WebKit). */
+export async function decodeSvg(svg: string, width: number, height: number): Promise<HTMLImageElement> {
+  const img = new Image(width, height);
+  img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  await img.decode();
+  return img;
+}
+
 async function detectPath(): Promise<BitmapPath> {
-  const img = new Image(1, 1);
-  img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(PROBE_SVG)}`;
   try {
-    await img.decode();
+    const img = await decodeSvg(PROBE_SVG, 1, 1);
     const direct = await createImageBitmap(img);
     const clean = isClean(direct);
     direct.close();
@@ -46,11 +56,7 @@ async function detectPath(): Promise<BitmapPath> {
 }
 
 function canvasBitmap(img: HTMLImageElement, width: number, height: number): Promise<ImageBitmap> {
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  canvas.getContext('2d')!.drawImage(img, 0, 0, width, height);
-  return createImageBitmap(canvas);
+  return createImageBitmap(drawToCanvas(img, width, height));
 }
 
 export function bitmapPath(): Promise<BitmapPath> {

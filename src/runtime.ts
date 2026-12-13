@@ -1,6 +1,8 @@
+import { resetUploadScratch } from './contexts/upload.js';
 import { HOST_ATTR, isElement } from './dom.js';
 import { GEOMETRY_ATTR } from './geometry/state.js';
 import { CanvasState, nearestState, stateForHost } from './host/canvas-state.js';
+import { resetCaches } from './snapshot/serializer.js';
 
 const states = new Map<HTMLCanvasElement, CanvasState>();
 let observedRoots = new WeakSet<Node>();
@@ -112,11 +114,7 @@ function injectStyle(root: Node): HTMLStyleElement {
 
 function scan(root: ParentNode): void {
   if (root instanceof HTMLCanvasElement) syncCanvas(root);
-  for (const canvas of Array.from(root.querySelectorAll('canvas'))) syncCanvas(canvas);
-}
-
-function stateOf(node: Node): CanvasState | null {
-  return (isElement(node) && stateForHost(node)) || nearestState(node);
+  for (const canvas of root.querySelectorAll('canvas')) syncCanvas(canvas);
 }
 
 const isStyleNode = (node: Node) =>
@@ -156,14 +154,20 @@ function onMutations(records: MutationRecord[]): void {
       else if (target.parentNode && isStyleNode(target.parentNode)) globalStyle = true;
     } else {
       if (target instanceof HTMLCanvasElement) states.get(target)?.adoptChildren();
-      const state = stateOf(target);
+      const hostState = isElement(target) ? stateForHost(target) : undefined;
+      const state = hostState || nearestState(target);
       let structural = false;
-      for (const node of [...Array.from(record.addedNodes), ...Array.from(record.removedNodes)]) {
-        if (!isElement(node)) continue;
-        structural = true;
-        if (isStyleNode(node)) globalStyle = true;
-        if (node.isConnected) scan(node);
-        else if (node instanceof HTMLCanvasElement || node.querySelector('canvas')) schedule();
+      for (const list of [record.addedNodes, record.removedNodes]) {
+        for (const node of list) {
+          if (!isElement(node)) continue;
+          structural = true;
+          if (hostState?.mode === 'auto' && node.parentNode !== target) {
+            delete (node as unknown as Record<string, unknown>).parentElement;
+          }
+          if (isStyleNode(node)) globalStyle = true;
+          if (node.isConnected) scan(node);
+          else if (node instanceof HTMLCanvasElement || node.querySelector('canvas')) schedule();
+        }
       }
       if (state) {
         if (structural) state.markStructure();
@@ -177,7 +181,7 @@ function onMutations(records: MutationRecord[]): void {
   if (globalStyle) for (const state of states.values()) state.markAll();
 }
 
-const OBSERVE: MutationObserverInit = { subtree: true, childList: true, attributes: true, characterData: true };
+export const OBSERVE: MutationObserverInit = { subtree: true, childList: true, attributes: true, characterData: true };
 
 export function observeRoot(root: Document | ShadowRoot): void {
   if (!observer || observedRoots.has(root)) return;
@@ -200,7 +204,7 @@ export function start(): void {
   observeRoot(document);
   // Shadow roots created before install; later ones come from attachShadow.
   const visit = (root: ParentNode) => {
-    for (const el of Array.from(root.querySelectorAll('*'))) {
+    for (const el of root.querySelectorAll('*')) {
       if (el.shadowRoot) {
         observeRoot(el.shadowRoot);
         visit(el.shadowRoot);
@@ -220,6 +224,8 @@ export function stop(): void {
   rafId = 0;
   afterAnimation?.disconnect();
   document.fonts?.removeEventListener('loadingdone', onFontsLoaded);
-  for (const canvas of Array.from(states.keys())) dropState(canvas);
+  for (const canvas of states.keys()) dropState(canvas);
   for (const style of injectedStyles.splice(0)) style.remove();
+  resetCaches();
+  resetUploadScratch();
 }

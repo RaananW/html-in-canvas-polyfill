@@ -4,9 +4,9 @@
 // SVG and convert it to a bitmap. See docs/SPIKE.md for the measurements
 // behind these choices.
 
-import { computedStyle } from '../dom.js';
+import { computedStyle, elementBoxSize, hiddenBox, px, styleSheetsOf, XHTML_NS } from '../dom.js';
 import { GEOMETRY_ATTR } from '../geometry/state.js';
-import { toBitmap } from './bitmap.js';
+import { decodeSvg, toBitmap } from './bitmap.js';
 import {
   CARET_VAR,
   caretBefore,
@@ -32,18 +32,28 @@ export interface SnapshotOptions {
   styles?: { cache: StyleCache; fresh: (el: Element) => boolean };
 }
 
+const SIDES = ['top', 'right', 'bottom', 'left'] as const;
+const LOGICAL_SIDES = ['block-start', 'block-end', 'inline-start', 'inline-end'] as const;
+/** What element geometry overrides on the elements it applies to. */
+const GEOMETRY_OVERRIDES = ['position', 'z-index', 'clip-path', 'translate', 'rotate', 'scale'];
+const TRANSFORM_PROPS = ['transform', 'transform-origin', 'perspective-origin'];
+const GRID_PROPS = ['grid-template-columns', 'grid-template-rows'];
+
 /**
  * Values read again for every element: getComputedStyle reports used values
  * for most of these, so they change with layout, anywhere. The others are the
  * ones element geometry overrides (position, z-index, clip-path and the
  * individual transforms), whose rules change as elements are drawn.
  */
-const LAYOUT = new Set(
-  ['width', 'height', 'inline-size', 'block-size', 'top', 'right', 'bottom', 'left', 'transform', 'transform-origin', 'perspective-origin', 'grid-template-columns', 'grid-template-rows', 'position', 'z-index', 'clip-path', 'translate', 'rotate', 'scale'].concat(
-    ...['margin', 'padding'].map((box) => ['top', 'right', 'bottom', 'left', 'block-start', 'block-end', 'inline-start', 'inline-end'].map((side) => `${box}-${side}`)),
-    ['block-start', 'block-end', 'inline-start', 'inline-end'].map((side) => `inset-${side}`),
-  ),
-);
+const LAYOUT = new Set([
+  'width', 'height', 'inline-size', 'block-size',
+  ...TRANSFORM_PROPS,
+  ...GRID_PROPS,
+  ...SIDES,
+  ...GEOMETRY_OVERRIDES,
+  ...['margin', 'padding'].flatMap((box) => [...SIDES, ...LOGICAL_SIDES].map((side) => `${box}-${side}`)),
+  ...LOGICAL_SIDES.map((side) => `inset-${side}`),
+]);
 
 interface StyleEntry {
   /** The values that differ from `defaults`, without the layout ones. */
@@ -54,11 +64,9 @@ interface StyleEntry {
   decls?: Array<[string, string]>;
   /** The layout values the last snapshot used. */
   layout?: Map<string, string>;
+  /** Whether the element carried `GEOMETRY_ATTR` on the previous snapshot. */
+  hadGeometry?: boolean;
 }
-
-const SIDES = ['top', 'right', 'bottom', 'left'] as const;
-/** What element geometry overrides on the elements it applies to. */
-const GEOMETRY_OVERRIDES = ['position', 'z-index', 'clip-path', 'translate', 'rotate', 'scale'];
 
 /** Physical sides for the block and inline axes, or null when the writing mode isn't one we map. */
 function logicalSides(writingMode: string, direction: string): { block: [string, string]; inline: [string, string] } | null {
@@ -92,10 +100,12 @@ function relayout(el: Element, cs: CSSStyleDeclaration, kept: StyleEntry, defaul
     read(`padding-${side}`);
   }
   const geometry = el.hasAttribute(GEOMETRY_ATTR);
-  if (geometry) for (const n of GEOMETRY_OVERRIDES) read(n);
-  if (geometry || out.get('position') !== 'static') for (const side of SIDES) read(side);
-  if (geometry || resized) for (const n of ['transform', 'transform-origin', 'perspective-origin']) read(n);
-  if (value('display').includes('grid')) for (const n of ['grid-template-columns', 'grid-template-rows']) read(n);
+  const checkGeometry = geometry || !!kept.hadGeometry;
+  kept.hadGeometry = geometry;
+  if (checkGeometry) for (const n of GEOMETRY_OVERRIDES) read(n);
+  if (checkGeometry || out.get('position') !== 'static') for (const side of SIDES) read(side);
+  if (checkGeometry || resized) for (const n of TRANSFORM_PROPS) read(n);
+  if (value('display').includes('grid')) for (const n of GRID_PROPS) read(n);
   const sides = logicalSides(value('writing-mode'), value('direction'));
   for (const name of layoutNames!) {
     const m = /^(margin|padding|inset)-(block|inline)-(start|end)$/.exec(name);
@@ -188,18 +198,21 @@ export interface SnapshotResult {
   cssHeight: number;
 }
 
-const XHTML_NS = 'http://www.w3.org/1999/xhtml';
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const XLINK_NS = 'http://www.w3.org/1999/xlink';
 const TRANSPARENT_PIXEL =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
 
 const resourceCache = new Map<string, Promise<string | null>>();
 const defaultStyleCache = new Map<string, Map<string, string>>();
+let baseline: Map<string, string> | undefined;
 let sandbox: HTMLIFrameElement | null = null;
 let pseudoCounter = 0;
 
 export function resetCaches(): void {
   resourceCache.clear();
   defaultStyleCache.clear();
+  baseline = undefined;
   sandbox?.remove();
   sandbox = null;
   layoutUnit = undefined;
@@ -208,11 +221,7 @@ export function resetCaches(): void {
 
 function getSandboxDoc(): Document {
   if (!sandbox) {
-    sandbox = document.createElement('iframe');
-    sandbox.setAttribute('aria-hidden', 'true');
-    sandbox.style.cssText =
-      'position:fixed;left:-10000px;top:0;width:100px;height:100px;visibility:hidden;border:0';
-    document.documentElement.appendChild(sandbox);
+    sandbox = hiddenBox('iframe', 'width:100px;height:100px;border:0');
     const doc = sandbox.contentDocument!;
     doc.open();
     doc.write('<!doctype html><html><body></body></html>');
@@ -280,7 +289,12 @@ function readStyle(el: Element, pseudo: string | null, ctx: CloneContext): ReadS
     const values = new Map<string, string>();
     for (const [name, value] of map) if (!LAYOUT.has(name) && value !== defaults.get(name)) values.set(name, value);
     layoutNames ??= standardNames!.html.filter((n) => LAYOUT.has(n));
-    const entry: StyleEntry = { values, defaults, layout: new Map(layoutNames.map((n) => [n, map.get(n)!])) };
+    const entry: StyleEntry = {
+      values,
+      defaults,
+      layout: new Map(layoutNames.map((n) => [n, map.get(n)!])),
+      hadGeometry: !pseudo && el.hasAttribute(GEOMETRY_ATTR),
+    };
     styles.cache.set(el, pseudo, entry);
     style = whole(map, entry);
   }
@@ -315,22 +329,28 @@ const LISTS = new Set(['ul', 'ol', 'menu', 'dir']);
 // element in the same state. Its `appearance` stays the UA's, so a changed one
 // is still written.
 function getDefaultStyle(src: Element, pseudo: string | null): Map<string, string> {
+  const ns = src.namespaceURI ?? XHTML_NS;
+  const tag = src.localName;
   const type = src instanceof HTMLInputElement ? src.type : '';
   const appearance = pseudo ? '' : computedStyle(src).appearance;
   const disabled = src.matches(':disabled');
-  const nested = LISTS.has(src.localName) && !!src.parentElement?.closest('ul,ol,menu,dir');
-  const key = `${src.localName}[${type}]${pseudo ?? ''}${disabled ? ':' : ''}${nested ? '>' : ''}`;
+  const nested = ns === XHTML_NS && LISTS.has(tag) && !!src.parentElement?.closest('ul,ol,menu,dir');
+  const key = `${ns}|${tag}[${type}]${pseudo ?? ''}${disabled ? ':' : ''}${nested ? '>' : ''}`;
   const read = (key: string, appearance = '') => {
     let style = defaultStyleCache.get(key);
     if (!style) {
       const doc = getSandboxDoc();
-      const parent = nested ? doc.body.appendChild(doc.createElement('ul')) : doc.body;
-      const el = parent.appendChild(doc.createElement(src.localName)) as HTMLElement;
+      const parent = nested
+        ? doc.body.appendChild(doc.createElement('ul'))
+        : ns === SVG_NS && tag !== 'svg'
+          ? doc.body.appendChild(doc.createElementNS(SVG_NS, 'svg'))
+          : doc.body;
+      const el = parent.appendChild(doc.createElementNS(ns, tag));
       if (type) el.setAttribute('type', type);
       el.toggleAttribute('disabled', disabled);
-      el.style.appearance = appearance;
+      if (appearance) (el as HTMLElement).style.appearance = appearance;
       style = styleToMap(doc.defaultView!.getComputedStyle(el, pseudo), EMPTY, src instanceof SVGElement);
-      (nested ? parent : el).remove();
+      (parent !== doc.body ? parent : el).remove();
       defaultStyleCache.set(key, style);
     }
     return style;
@@ -470,7 +490,7 @@ export function snapToUnit(value: string, unit: number): string {
 }
 
 function baselineStyle(): Map<string, string> {
-  return defaultStyleCache.get('div[]') ?? getDefaultStyle(getSandboxDoc().createElement('div'), null);
+  return (baseline ??= getDefaultStyle(getSandboxDoc().createElement('div'), null));
 }
 
 // `min-width: auto` computes to `0px` outside flex/grid items (like the UA
@@ -492,12 +512,13 @@ function collectFamilies(value: string | undefined, into: Set<string>): void {
   for (const f of value.split(',')) into.add(f.trim().replace(/^['"]|['"]$/g, '').toLowerCase());
 }
 
+const toCss = (list: Array<[string, string]>) => list.map(([n, v]) => `${n}:${v}`).join(';');
+
 function applyDeclarations(
   decls: Array<[string, string]>,
   ctx: CloneContext,
   apply: (css: string) => void,
 ): void {
-  const toCss = (list: Array<[string, string]>) => list.map(([n, v]) => `${n}:${v}`).join(';');
   if (!decls.some(([, v]) => v.includes('url('))) {
     apply(toCss(decls));
     return;
@@ -536,14 +557,28 @@ function clonePseudo(
   }
 }
 
+const ROOT_RESET: ReadonlyArray<[string, string]> = [
+  ['margin', '0'],
+  ['inset', 'auto'],
+  ['transform', 'none'],
+  ['translate', 'none'],
+  ['rotate', 'none'],
+  ['scale', 'none'],
+  // Computed min/max sizes keep percentages, which would resolve against
+  // the snapshot instead of the canvas. The pinned width/height suffice.
+  ['min-width', '0'],
+  ['max-width', 'none'],
+  ['min-height', '0'],
+  ['max-height', 'none'],
+];
+
 const isFormControl = (el: Element) =>
   el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement;
 
 function copyFormState(src: Element, clone: Element): void {
   if (src instanceof HTMLInputElement) {
     if (src.type === 'checkbox' || src.type === 'radio') {
-      if (src.checked) clone.setAttribute('checked', '');
-      else clone.removeAttribute('checked');
+      clone.toggleAttribute('checked', src.checked);
     } else if (src.type === 'password') {
       // The clone masks it the same way; the real value never enters the snapshot.
       clone.setAttribute('value', 'x'.repeat([...src.value].length));
@@ -554,10 +589,7 @@ function copyFormState(src: Element, clone: Element): void {
     clone.textContent = src.value;
   } else if (src instanceof HTMLSelectElement) {
     const opts = clone.querySelectorAll('option');
-    Array.from(src.options).forEach((o, i) => {
-      if (o.selected) opts[i]?.setAttribute('selected', '');
-      else opts[i]?.removeAttribute('selected');
-    });
+    for (let i = 0; i < src.options.length; i++) opts[i]?.toggleAttribute('selected', src.options[i]!.selected);
   }
 }
 
@@ -565,13 +597,13 @@ function copyFormState(src: Element, clone: Element): void {
  * Children in the flat tree: an open shadow root replaces the light children,
  * and a slot is replaced by its assigned nodes (or its fallback content).
  */
-function flatChildren(el: Element): Node[] {
-  if (el.shadowRoot) return Array.from(el.shadowRoot.childNodes);
+function flatChildren(el: Element): ArrayLike<Node> {
+  if (el.shadowRoot) return el.shadowRoot.childNodes;
   if (el instanceof HTMLSlotElement && el.getRootNode() instanceof ShadowRoot) {
     const assigned = el.assignedNodes();
     if (assigned.length > 0) return assigned;
   }
-  return Array.from(el.childNodes);
+  return el.childNodes;
 }
 
 function cloneNode(
@@ -612,17 +644,19 @@ function cloneNode(
   if (!isRoot && ctx.isBoundary?.(el)) {
     // Nested drawables have their own snapshots. Keep the box so siblings lay
     // out the same, but paint nothing.
-    const he = el as HTMLElement;
+    const { width, height } = elementBoxSize(el);
     const decls = declarationsFor(style, getDefaultStyle(el, null), parentStyle, unpinFill);
     decls.push(
       ['box-sizing', 'border-box'],
-      ['width', `${he.offsetWidth}px`],
-      ['height', `${he.offsetHeight}px`],
+      ['width', `${width}px`],
+      ['height', `${height}px`],
       ['visibility', 'hidden'],
       ['animation', 'none'],
       ['transition', 'none'],
     );
-    const box = document.createElementNS(XHTML_NS, el.localName === 'canvas' ? 'span' : el.localName);
+    const box = el.localName === 'canvas'
+      ? document.createElement('span')
+      : document.createElementNS(el.namespaceURI ?? XHTML_NS, el.localName);
     box.setAttribute('style', decls.map(([n, v]) => `${n}:${v.replace(/url\([^)]*\)/g, 'none')}`).join(';'));
     return box;
   }
@@ -656,8 +690,8 @@ function cloneNode(
     // scrollbars take so content wraps exactly as in the live element.
     const he = el as HTMLElement;
     const cs = computedStyle(el);
-    const gutterX = he.offsetWidth - he.clientWidth - parseFloat(cs.borderLeftWidth) - parseFloat(cs.borderRightWidth);
-    const gutterY = he.offsetHeight - he.clientHeight - parseFloat(cs.borderTopWidth) - parseFloat(cs.borderBottomWidth);
+    const gutterX = he.offsetWidth - he.clientWidth - px(cs.borderLeftWidth) - px(cs.borderRightWidth);
+    const gutterY = he.offsetHeight - he.clientHeight - px(cs.borderTopWidth) - px(cs.borderBottomWidth);
     decls.push(['overflow', 'hidden']);
     if (gutterX > 0 || gutterY > 0) decls.push(['scrollbar-gutter', 'stable']);
   }
@@ -665,35 +699,21 @@ function cloneNode(
     // Inputs can't be scrolled in the snapshot; indent the text instead.
     decls.push(['text-indent', `calc(${style.get('text-indent') ?? '0px'} - ${Math.abs(el.scrollLeft)}px)`]);
   }
-  if (isRoot) {
-    decls.push(
-      ['margin', '0'],
-      ['inset', 'auto'],
-      ['transform', 'none'],
-      ['translate', 'none'],
-      ['rotate', 'none'],
-      ['scale', 'none'],
-      // Computed min/max sizes keep percentages, which would resolve against
-      // the snapshot instead of the canvas. The pinned width/height suffice.
-      ['min-width', '0'],
-      ['max-width', 'none'],
-      ['min-height', '0'],
-      ['max-height', 'none'],
-      ...(ctx.rootStyle ?? []),
-    );
-  }
+  if (isRoot) decls.push(...ROOT_RESET, ...(ctx.rootStyle ?? []));
   applyDeclarations(decls, ctx, (css) => clone.setAttribute('style', css));
   clonePseudo(el, clone, style, ctx);
 
+  const inlineAttr = (url: string, attr: string) =>
+    ctx.pending.push(inlineUrl(url).then((data) => clone.setAttribute(attr, data ?? TRANSPARENT_PIXEL)));
   if (el instanceof HTMLImageElement) {
     const url = el.currentSrc || el.src;
     clone.removeAttribute('srcset');
     clone.removeAttribute('loading');
-    if (url) {
-      ctx.pending.push(
-        inlineUrl(url).then((data) => clone.setAttribute('src', data ?? TRANSPARENT_PIXEL)),
-      );
-    }
+    if (url) inlineAttr(url, 'src');
+  } else if (el instanceof SVGElement && el.localName === 'image') {
+    const href = el.getAttribute('href') || el.getAttributeNS(XLINK_NS, 'href');
+    clone.removeAttributeNS(XLINK_NS, 'href');
+    if (href) inlineAttr(new URL(href, el.ownerDocument.baseURI).href, 'href');
   }
 
   let target: Element = clone;
@@ -704,12 +724,12 @@ function cloneNode(
     clone.appendChild(target);
   }
   const children = flatChildren(el);
-  children.forEach((child, i) => {
+  for (let i = 0; i < children.length; i++) {
     const caret = caretBefore(el, i, ctx.sel);
     if (caret) target.appendChild(caret);
-    const c = cloneNode(child, style, ctx, false);
+    const c = cloneNode(children[i]!, style, ctx, false);
     if (c) target.appendChild(c);
-  });
+  }
   const caret = caretBefore(el, children.length, ctx.sel);
   if (caret) target.appendChild(caret);
   // After children so <option> clones exist.
@@ -754,7 +774,10 @@ const VAR_RE = /var\(\s*(--[\w-]+)/g;
  */
 function scanSheets(root: Element): SheetScan {
   const scan: SheetScan = { fontFaces: [], pseudoRules: [], customProps: new Set() };
-  for (const sheet of Array.from(document.styleSheets)) {
+  const doc = root.ownerDocument;
+  const rootNode = root.getRootNode();
+  const all = rootNode instanceof ShadowRoot ? [...styleSheetsOf(doc), ...styleSheetsOf(rootNode)] : styleSheetsOf(doc);
+  for (const sheet of all) {
     let cssRules: CSSRuleList;
     try {
       cssRules = sheet.cssRules;
@@ -762,9 +785,9 @@ function scanSheets(root: Element): SheetScan {
       // A cross-origin stylesheet can't be read.
       continue;
     }
-    const base = sheet.href ?? document.baseURI;
+    const base = sheet.href ?? doc.baseURI;
     const walk = (list: CSSRuleList) => {
-      for (const rule of Array.from(list)) {
+      for (const rule of list) {
         if (rule instanceof CSSFontFaceRule) {
           const family = rule.style
             .getPropertyValue('font-family')
@@ -799,9 +822,7 @@ function escapeXmlText(s: string): string {
 }
 
 export async function snapshot(el: Element, opts: SnapshotOptions): Promise<SnapshotResult> {
-  const he = el as HTMLElement;
-  const cssWidth = he.offsetWidth ?? 0;
-  const cssHeight = he.offsetHeight ?? 0;
+  const { width: cssWidth, height: cssHeight } = elementBoxSize(el);
   const width = Math.round(cssWidth * opts.scaleX);
   const height = Math.round(cssHeight * opts.scaleY);
   if (width <= 0 || height <= 0) return { bitmap: null, width: 0, height: 0, cssWidth, cssHeight };
@@ -829,18 +850,12 @@ export async function snapshot(el: Element, opts: SnapshotOptions): Promise<Snap
   const svgFor = (caret: string) =>
     // Scale with a CSS transform rather than viewBox: WebKit rasterizes
     // foreignObject content at 1x and ignores the viewBox scale.
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">` +
+    `<svg xmlns="${SVG_NS}" width="${width}" height="${height}">` +
     `<foreignObject x="0" y="0" width="${width}" height="${height}">` +
     `<div xmlns="${XHTML_NS}" style="width:${cssWidth}px;height:${cssHeight}px;${CARET_VAR}:${caret};` +
     `transform:scale(${width / cssWidth},${height / cssHeight});transform-origin:0 0">` +
     `<style>${escapeXmlText(css)}</style>${body}</div></foreignObject></svg>`;
-  const render = async (svg: string) => {
-    // Data URLs only: blob URLs taint the canvas in Chromium and WebKit.
-    const img = new Image(width, height);
-    img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
-    await img.decode();
-    return toBitmap(img, width, height);
-  };
+  const render = async (svg: string) => toBitmap(await decodeSvg(svg, width, height), width, height);
   const caret = ctx.sel.caretColor;
   const svg = svgFor(caret ?? 'transparent');
   const [bitmap, caretOff] = await Promise.all([render(svg), caret ? render(svgFor('transparent')) : null]);
