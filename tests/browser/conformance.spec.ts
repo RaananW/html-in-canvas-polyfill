@@ -138,6 +138,41 @@ test('paint after requestPaint has records for children added in the same task',
   expect(result).toEqual([0, 0, 255, 255]);
 });
 
+test('paint after requestPaint includes same-task mutations to an already-captured drawable', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    document.body.innerHTML = `
+      <canvas id="c" width="400" height="200" content="drawable" style="display:block;width:200px;height:100px">
+        <div id="a" drawable style="width:50px;height:20px">
+          <div style="width:50px;height:20px;background:rgb(255,0,0)"></div>
+        </div>
+      </canvas>`;
+    const c = document.getElementById('c') as HTMLCanvasElement;
+    const a = document.getElementById('a')!;
+    const ctx = c.getContext('2d', { willReadFrequently: true })!;
+    const nextPaint = () => new Promise<CanvasPaintEvent>((r) => c.addEventListener('paint', r as EventListener, { once: true }));
+
+    await nextPaint();
+    ctx.drawElementImage(a, 0, 0);
+    const initial = Array.from(ctx.getImageData(20, 20, 1, 1).data);
+
+    // Clear children without changing #a's box size, and requestPaint() in the same task.
+    a.replaceChildren();
+    c.requestPaint();
+
+    const first = await nextPaint();
+    ctx.reset();
+    ctx.drawElementImage(a, 0, 0);
+    return {
+      initial,
+      changed: first.changedElements.map((e) => e.id),
+      after: Array.from(ctx.getImageData(20, 20, 1, 1).data),
+    };
+  });
+  expect(result.initial).toEqual([255, 0, 0, 255]);
+  expect(result.changed).toEqual(['a']);
+  expect(result.after).toEqual([0, 0, 0, 0]);
+});
+
 test('an ElementImage is only drawn into the canvas it was captured from', async ({ page }) => {
   const result = await page.evaluate(async () => {
     document.body.innerHTML = `

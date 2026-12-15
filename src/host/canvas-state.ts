@@ -106,7 +106,12 @@ export class CanvasState {
   readonly #nextCapture = new Map<Element, number>();
   readonly #observed = new Set<Element>();
   #allDirty = true;
-  #paintRequested = false;
+  /** Whether requestPaint() is pending; 'new' records a wait barrier on the next tick. */
+  #paintRequest: 'none' | 'new' | 'waiting' = 'none';
+  /** Captures a pending requestPaint() must wait for, mapped to the minimum batch tick required. */
+  readonly #paintWait = new Map<Element, number>();
+  /** In-flight captures started only for a running animation, not a DOM or style change. */
+  readonly #animationCaptures = new Set<Element>();
   #structureChanged = true;
   readonly #resizeObserver: ResizeObserver;
   readonly #abort = new AbortController();
@@ -118,7 +123,7 @@ export class CanvasState {
   readonly #stores: ReadonlyArray<{ delete(el: Element): unknown; clear(): void }> = [
     this.#observed, this.snapshots, this.#ready, this.#animating,
     this.#nextCapture, this.#styleChanges, this.#recheck, this.#dirty, this.#redo,
-    this.#hoverChecks, this.#selected, this.#blinked,
+    this.#paintWait, this.#hoverChecks, this.#selected, this.#blinked,
   ];
   #blinkTimer: ReturnType<typeof setInterval> | undefined;
   readonly geometry: Geometry;
@@ -371,7 +376,7 @@ export class CanvasState {
   }
 
   requestPaint(): void {
-    this.#paintRequested = true;
+    this.#paintRequest = 'new';
     this.#callbacks.schedule();
   }
 
@@ -496,7 +501,7 @@ export class CanvasState {
       }
       this.#hoverChecks.clear();
     }
-    const hasPaint = this.#ready.size > 0 || this.#blinked.size > 0 || this.#paintRequested;
+    const hasPaint = this.#ready.size > 0 || this.#blinked.size > 0 || this.#paintRequest !== 'none';
     if (!this.#allDirty && !this.#dirty.size && !this.#animating.size && !hasPaint) {
       return this.#inFlight.size > 0;
     }
@@ -508,6 +513,7 @@ export class CanvasState {
       for (const el of this.#observed) this.#dirty.add(el);
     }
     const now = performance.now();
+    let animatingOnly: Set<Element> | undefined;
     for (const el of this.#animating) {
       if (!el.isConnected || !el.getAnimations({ subtree: true }).some((a) => a.playState === 'running')) {
         // The end state is captured at once.
@@ -517,18 +523,34 @@ export class CanvasState {
       }
       if (this.#dirty.has(el) || this.#inFlight.has(el) || now < (this.#nextCapture.get(el) ?? 0)) continue;
       this.#dirty.add(el);
+      (animatingOnly ??= new Set()).add(el);
     }
     if (this.#dirty.size > 0) {
       if (rules === undefined) rules = pageRules(this.canvas.ownerDocument);
       for (const el of this.#dirty) {
         if (!this.#observed.has(el)) continue;
         if (this.#inFlight.has(el)) this.#redo.add(el);
-        else this.#capture(el, rules, hoverSigs?.get(el));
+        else this.#capture(el, rules, hoverSigs?.get(el), animatingOnly?.has(el));
       }
       this.#dirty.clear();
     }
+    if (this.#paintRequest === 'new') {
+      this.#paintRequest = 'waiting';
+      for (const [el, batch] of this.#inFlight) {
+        if (!this.#observed.has(el)) continue;
+        const redo = this.#redo.has(el);
+        if (!redo && this.#animationCaptures.has(el)) continue;
+        // A redo waits for the fresh capture that starts after the superseded batch settles.
+        const target = redo ? this.#ticks : batch;
+        if (target > (this.#paintWait.get(el) ?? 0)) this.#paintWait.set(el, target);
+      }
+    }
 
-    if (hasPaint && ![...this.#inFlight.keys()].some((el) => !this.snapshots.has(el) && !this.#ready.has(el))) {
+    if (
+      hasPaint &&
+      this.#paintWait.size === 0 &&
+      ![...this.#inFlight.keys()].some((el) => !this.snapshots.has(el) && !this.#ready.has(el))
+    ) {
       // A snapshot waits for the others that started in the same tick.
       const running = new Set(this.#inFlight.values());
       if (![...this.#ready.values()].some(([, batch]) => running.has(batch))) this.#dispatchPaint();
@@ -536,9 +558,10 @@ export class CanvasState {
     return this.#inFlight.size > 0 || this.#dirty.size > 0 || this.#animating.size > 0;
   }
 
-  #capture(el: Element, rules: PageRules | null, sig?: Signature): void {
+  #capture(el: Element, rules: PageRules | null, sig?: Signature, animationOnly = false): void {
     const batch = this.#ticks;
     this.#inFlight.set(el, batch);
+    if (animationOnly) this.#animationCaptures.add(el);
     const styles = this.#styleCache ? { cache: this.#styleCache, fresh: this.#freshStyles(el, rules, sig) } : undefined;
     const scaleX = this.#scaleX;
     const scaleY = this.#scaleY;
@@ -580,6 +603,9 @@ export class CanvasState {
       .finally(() => {
         if (this.#observed.has(el)) this.#nextCapture.set(el, performance.now() + ms * ANIMATION_CAPTURE_SPACING);
         this.#inFlight.delete(el);
+        this.#animationCaptures.delete(el);
+        const wait = this.#paintWait.get(el);
+        if (wait !== undefined && batch >= wait) this.#paintWait.delete(el);
         if (this.#redo.delete(el)) this.#dirty.add(el);
         this.#callbacks.schedule();
       });
@@ -695,7 +721,7 @@ export class CanvasState {
     const changedElements = reverseTreeOrder(new Set([...this.#ready.keys(), ...this.#blinked]));
     this.#ready.clear();
     this.#blinked.clear();
-    this.#paintRequested = false;
+    this.#paintRequest = 'none';
     this.canvas.dispatchEvent(new CanvasPaintEvent('paint', { changedElements }));
   }
 

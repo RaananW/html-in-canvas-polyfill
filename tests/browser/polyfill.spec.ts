@@ -338,3 +338,50 @@ test('non-drawable DOM changes inside one drawable do not re-snapshot an unrelat
   });
   expect(changed).toEqual({ added: ['a'], removed: ['a'] });
 });
+
+test('continuously animating drawable does not starve requestPaint while mutated sibling waits for fresh pixels', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    document.body.innerHTML = `
+      <style>
+        @keyframes pulse { from { opacity: 0.4; } to { opacity: 1; } }
+        #spin { animation: pulse 200ms linear infinite alternate; }
+      </style>
+      <canvas id="c" width="400" height="200" content="drawable" style="display:block;width:200px;height:100px">
+        <div id="spin" drawable style="width:20px;height:20px;background:rgb(0,0,255)"></div>
+        <div id="a" drawable style="width:50px;height:20px">
+          <div style="width:50px;height:20px;background:rgb(255,0,0)"></div>
+        </div>
+      </canvas>`;
+    const c = document.getElementById('c') as HTMLCanvasElement;
+    const a = document.getElementById('a')!;
+    const ctx = c.getContext('2d', { willReadFrequently: true })!;
+    const nextPaint = () => new Promise<CanvasPaintEvent>((r) => c.addEventListener('paint', r as EventListener, { once: true }));
+
+    // Let the initial paint and at least one animation frame run.
+    await nextPaint();
+    await nextPaint();
+
+    a.replaceChildren();
+    c.requestPaint();
+    const first = await nextPaint();
+    ctx.reset();
+    ctx.drawElementImage(a, 0, 0);
+    const afterMutation = Array.from(ctx.getImageData(20, 20, 1, 1).data);
+
+    // Repeated requestPaint() calls while #spin keeps animating still fire promptly.
+    let paints = 0;
+    for (let i = 0; i < 3; i++) {
+      c.requestPaint();
+      await nextPaint();
+      paints++;
+    }
+    return {
+      changed: first.changedElements.map((e) => e.id),
+      afterMutation,
+      paints,
+    };
+  });
+  expect(result.changed).toContain('a');
+  expect(result.afterMutation).toEqual([0, 0, 0, 0]);
+  expect(result.paints).toBe(3);
+});
