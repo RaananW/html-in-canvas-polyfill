@@ -4,6 +4,17 @@ All notable changes to `@underglass/html-in-canvas-polyfill`. The polyfill
 does nothing in browsers with native HTML-in-Canvas support, so these changes
 only affect browsers without it.
 
+## 1.0.1 (2026-12-15)
+
+### Fixed
+
+- **`requestPaint()` snapshot race:** hold `paint` dispatch while captures
+  for DOM or style mutations already observed by `CanvasState.tick()` (including
+  queued `#redo` captures and earlier `#ready` batches) are still in flight on
+  already-captured drawables, preventing a premature `paint` event with
+  `changedElements: []` and stale pixels. Animation-only captures from
+  continuously animating drawables do not block `requestPaint()`.
+
 ## 1.0.0 (2026-12-13)
 
 First stable release, tested across Chromium, WebKit (macOS and Linux),
