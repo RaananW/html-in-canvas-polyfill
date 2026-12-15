@@ -194,6 +194,12 @@ invalidation rules are in `CanvasState.freshStyles` and `markStyle`
 `src/snapshot/selectors.ts`, which replaces `hover.ts`. Where it departs
 from the design above:
 
+- **Style storage is shared by pseudo-element type.** One `WeakMap` holds
+  the elements' own styles and up to three more hold `::before`, `::after`
+  and `::placeholder` styles. Dropping an element clears all its entries.
+- **Sibling invalidation walks each chain once.** When the page uses `+`
+  or `~`, each dirty root adds its next sibling to the same set being
+  visited. Overlapping changes no longer rescan the same tail of a list.
 - **Declarations are kept, not only values.** A reused element keeps its
   finished declarations and diffs only its re-read properties against its
   UA default and parent. Diffing ~380 properties per element was the next

@@ -74,6 +74,44 @@ const box = (id: string, style: string) => `<div id="${id}" style="width:20px;he
 const canvas = (layer: string, around = '') =>
   `${around}<canvas id="c" width="400" height="200" content="drawable" style="display:block;width:200px;height:100px">${layer}</canvas>`;
 
+test('overlapping sibling changes reach the last pseudo-element in one pass', async ({ page }) => {
+  await open(page, true);
+  const html = canvas(
+    `<div id="layer" drawable style="display:flex">${'<i></i>'.repeat(10)}</div>`,
+    `<style>
+      i::before, i::after { content: ""; display: block; width: 20px; height: 10px; background: white }
+      i.on ~ i::before { background: blue }
+      i.on + i::after { background: red }
+    </style>`,
+  );
+  const result = await page.evaluate(async (html) => {
+    document.body.innerHTML = html;
+    const c = document.getElementById('c') as HTMLCanvasElement;
+    const layer = document.getElementById('layer')!;
+    const paint = () => new Promise((resolve) => c.addEventListener('paint', resolve, { once: true }));
+    await paint();
+    const rows = layer.querySelectorAll('i');
+    const next = Object.getOwnPropertyDescriptor(Element.prototype, 'nextElementSibling')!.get!;
+    let reads = 0;
+    for (const row of rows) {
+      Object.defineProperty(row, 'nextElementSibling', {
+        get() {
+          reads++;
+          return next.call(this);
+        },
+      });
+    }
+    for (const i of [6, 2, 4]) rows[i]!.classList.add('on');
+    await paint();
+    const ctx = c.getContext('2d')!;
+    ctx.drawElementImage(layer, 0, 0);
+    const pixel = (x: number, y: number) => Array.from(ctx.getImageData(x * 2, y * 2, 1, 1).data);
+    return { reads, count: rows.length, pixels: [pixel(10, 5), pixel(150, 15), pixel(190, 5), pixel(190, 15)] };
+  }, html);
+  expect(result.pixels).toEqual([WHITE, RED, BLUE, WHITE]);
+  expect(result.reads).toBeLessThanOrEqual(result.count);
+});
+
 const SCENARIOS: Record<string, Scenario> = {
   'a class change on a descendant': {
     html: canvas(`<div id="layer" drawable style="display:flex"><style>.x.on { background: blue !important }</style>${box('a', 'background:white')}${box('b', 'background:white').replace('<div', '<div class="x"')}</div>`),

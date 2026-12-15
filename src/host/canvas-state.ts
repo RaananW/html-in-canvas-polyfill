@@ -645,7 +645,11 @@ export class CanvasState {
       if (target) roots.add(target);
     }
     if (rules.siblings) {
-      for (const r of [...roots]) for (let s = r.nextElementSibling; s; s = s.nextElementSibling) roots.add(s);
+      // Set iteration visits added siblings too, so overlapping chains are walked only once.
+      for (const root of roots) {
+        const next = root.nextElementSibling;
+        if (next) roots.add(next);
+      }
     }
     const fresh = new Set<Element>();
     for (const r of roots) {

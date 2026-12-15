@@ -150,7 +150,8 @@ const pseudoMask = (el: Element) =>
 
 /** Styles kept between snapshots, per element and pseudo-element. */
 export class StyleCache {
-  readonly #entries = new WeakMap<Element, Map<string, StyleEntry>>();
+  // One weak map for elements (null) and one per active pseudo type, not a map per element.
+  readonly #entries = new Map<string | null, WeakMap<Element, StyleEntry>>();
   /** Elements read in full, and reused, by the last snapshot. */
   read = 0;
   reused = 0;
@@ -162,18 +163,18 @@ export class StyleCache {
   customProps: ReadonlySet<string> = EMPTY;
 
   get(el: Element, pseudo: string | null): StyleEntry | undefined {
-    return this.#entries.get(el)?.get(pseudo ?? '');
+    return this.#entries.get(pseudo)?.get(el);
   }
 
   set(el: Element, pseudo: string | null, entry: StyleEntry): void {
-    let byPseudo = this.#entries.get(el);
-    if (!byPseudo) this.#entries.set(el, (byPseudo = new Map()));
-    byPseudo.set(pseudo ?? '', entry);
+    let byElement = this.#entries.get(pseudo);
+    if (!byElement) this.#entries.set(pseudo, (byElement = new WeakMap()));
+    byElement.set(el, entry);
   }
 
   /** Drops what's kept for `el` (its pseudo-elements included). */
   delete(el: Element): void {
-    this.#entries.delete(el);
+    for (const byElement of this.#entries.values()) byElement.delete(el);
   }
 
   /**
