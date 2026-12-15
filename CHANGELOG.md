@@ -4,6 +4,17 @@ All notable changes to `@underglass/html-in-canvas-polyfill`. The polyfill
 does nothing in browsers with native HTML-in-Canvas support, so these changes
 only affect browsers without it.
 
+## 1.1.0 (2026-12-15)
+
+### Performance
+
+- **Bulk updates:** when CSS uses `+` or `~`, incremental snapshots now
+  visit each affected sibling once. Changing every other row in a 1,000-row
+  Chromium benchmark reduced `nextElementSibling` reads from 250,500 to 1,000.
+- **Style cache:** sharing weak maps by pseudo-element type instead of
+  allocating a map per element reduced retained JavaScript heap by about
+  177 KiB after the first paint of the same list.
+
 ## 1.0.1 (2026-12-15)
 
 ### Fixed
