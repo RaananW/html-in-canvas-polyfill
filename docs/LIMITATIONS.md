@@ -65,6 +65,41 @@ found against native Chromium is listed here first and fixed separately.
 | `GPUQueue.drawElementImageToTexture` | Main thread and workers with the worker entry. Full otherwise, including source rectangles, `size`, `premultipliedAlpha`, and color formats that `copyExternalImageToTexture` accepts. |
 | Legacy `texElementImage2D`, `GPUQueue.copyElementImageToTexture` | Not provided. Native Chromium 156 has them with shapes that differ from the explainer. |
 
+### Negative and zero sizes in `drawElementImage`
+
+The spec draft asks for an element drawn with a negative width or height to
+keep its original orientation. Native Chromium normalises both rectangles,
+as `drawImage()` does, and draws nothing when either one is empty. The
+polyfill passes the numbers to `drawImage()` unchanged, so its pixels follow
+the same rules in every browser. The conformance tests check negative and
+zero destination sizes, negative and zero source sizes, and both negative at
+once, against native Chromium and the polyfill.
+
+One difference remains. The polyfill's automatic element geometry (the hit
+region) isn't normalised. A negative size mirrors the hit region relative
+to what is painted, and a zero destination size still sets a collapsed
+geometry. Native Chromium normalises the rectangles first and skips the
+geometry update when one is empty. Pass `preserveElementGeometry: true`, or
+set the geometry with `updateElementGeometry()`, when drawing with negative
+or zero sizes.
+
+The spec's text on these cases is still under review, so native behaviour
+may change. If it does, the conformance tests will fail on the native
+Chromium project.
+
+### Web platform tests
+
+The polyfill isn't run against the web platform tests in
+`html/canvas/element/manual/draw-element-image`. They are manual, tentative
+tests. They rely on canvas children being laid out in place, which the
+polyfill imitates by moving them (see below), and running them would need a
+separate harness and a checkout of the suite. The repository's conformance
+tests use native Chromium as the reference instead, since it is the only
+engine that implements the API. Failures in Firefox's own native
+implementation don't apply here: the polyfill never runs where the API is
+native. This is worth revisiting if the suite gains automated tests for the
+API.
+
 ## How content is laid out
 
 Native browsers lay out canvas children in place. The polyfill can't, so it
