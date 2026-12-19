@@ -328,3 +328,43 @@ the snapshot to a different font than the page uses, so text in that port can
 be wider or narrower than the live DOM. Safari on macOS is not affected. CI
 runs on GPU-less Linux runners: WebGL and WebGPU tests skip when the browser
 has no usable adapter, and text-heavy pixel budgets are looser there.
+
+## Engines
+
+Some 3D engines upload HTML elements to textures through this API. Here is
+what they call and whether that works on the polyfill. The results come from
+reading each engine's WebGL source (December 2026). Neither engine has been run
+against the polyfill in a browser yet. Each result depends on which calls the
+engine makes, not on the browser, so it is the same in Chromium (flag off),
+Firefox and WebKit. The WebGPU renderers of both engines were not checked.
+
+| Engine | What it calls | On the polyfill |
+|---|---|---|
+| three.js r187 (`0.187.0`), `HTMLTexture` with `WebGLRenderer` | Checks `'texElementImage2D' in gl`, then calls `texElementImage2D(TEXTURE_2D, RGBA8, element)` (or the six-argument form for Chrome 138–149). Sets `layoutsubtree` on the renderer's canvas, appends the element to it, and listens with `onpaint`, `changedElements` and `requestPaint()`. | **Not supported**, because it calls only the legacy `texElementImage2D`, which the polyfill doesn't provide (see [API coverage](#api-coverage)). The texture is never uploaded. |
+| three.js development branch (not released) | Checks for `texElementSubImage2D` and calls `texElementSubImage2D(TEXTURE_2D, 0, 0, 0, element, { width, height })` into RGBA8 storage, sized with `getElementImageDefaultSize()`. Sets `content="drawable"` and the `drawable` attribute. | **Needs a fix** in three.js or the polyfill. Before each upload it checks `element.parentNode !== canvas`, and if that's true it appends the element again and returns without uploading. The polyfill moves canvas children into a sibling host and changes only `parentElement`, so `parentNode` is the host: the check is true every time, and the texture never uploads. The `HTMLTexture` constructor has the same problem: it looks for `requestPaint` on `element.parentNode`, finds the host instead, and doesn't connect `onpaint`. |
+| PlayCanvas 2.25.0, WebGL device | Sets `supportsHtmlTextures` when the graphics device is created, if `texElementSubImage2D` (or the legacy `texElementImage2D`) exists. Uploads with `texElementSubImage2D(TEXTURE_2D, level, 0, 0, element, { width, height })` into RGBA8 storage, sized with `getBoundingClientRect()`, and applies the texture's `flipY` and `premultiplyAlpha`. Uses the legacy call only when `texElementSubImage2D` is missing. | **Expected to work, not yet shown.** Every call is one the polyfill provides. To work, it needs the polyfill installed before the graphics device is created, an 8-bit RGBA texture, and the first upload after the element's first `paint` (an upload before that throws). Placing the element in the canvas and calling the upload on `paint` is left to the application, and that part of PlayCanvas wasn't read. |
+
+### TypeScript: `@types/dom-html-in-canvas`
+
+DefinitelyTyped publishes `@types/dom-html-in-canvas` (`0.0.0`), the API as
+shipped in Chrome 157. It clashes with the global declarations that come with
+this package. This was tested with TypeScript 6.0.3 (`strict`,
+`skipLibCheck: false`) by type-checking the polyfill's `src/index.ts` with
+`types: ["dom-html-in-canvas"]`. That gives 9 errors, and without that line
+there are none:
+
+- TS2717 on `HTMLCanvasElement.content`. The shared types declare it as
+  `string`, and this package as `'fallback' | 'drawable'`.
+- TS2717 on `onpaint`, `onelementgeometryupdate`, and the `paint` and
+  `elementgeometryupdate` entries of `HTMLCanvasElementEventMap`. Each package
+  declares its own `CanvasPaintEvent` and `ElementGeometryUpdateEvent`.
+- TS2320 on `CanvasRenderingContext2D`, `OffscreenCanvasRenderingContext2D`,
+  `WebGLRenderingContext` and `WebGL2RenderingContext`, because
+  `drawElementImage` and `texElementSubImage2D` are declared differently in the
+  two packages.
+
+Use one set of types or the other. Importing this package loads its own types,
+so don't also name `dom-html-in-canvas` in `types` or with
+`/// <reference types>`. The shared package asks to be named explicitly, so
+installing it without naming it doesn't load it. The test above confirms this
+for TypeScript 6.0.3. The result with `skipLibCheck: true` hasn't been checked.
