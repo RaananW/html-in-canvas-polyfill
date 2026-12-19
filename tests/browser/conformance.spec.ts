@@ -87,6 +87,60 @@ test('maps source rectangles in CSS pixels', async ({ page }) => {
   expect(result.beyond).toEqual([0, 0, 0, 0]);
 });
 
+// Negative sizes paint the element in its original orientation: both
+// rectangles are normalised, as drawImage() normalises them. An empty source or
+// destination draws nothing and doesn't throw. Each case is one entry, so a
+// failure shows what native Chromium did.
+test('normalises negative sizes and draws nothing for zero sizes', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    document.body.innerHTML = `
+      <canvas id="c" width="400" height="200" content="drawable">
+        <div id="a" drawable style="width:40px;height:20px;box-sizing:border-box;border-left:20px solid rgb(255,0,0);background:rgb(0,0,255)"></div>
+      </canvas>`;
+    const c = document.getElementById('c') as HTMLCanvasElement;
+    const a = document.getElementById('a')!;
+    await new Promise((r) => c.addEventListener('paint', r, { once: true }));
+    const ctx = c.getContext('2d', { willReadFrequently: true })!;
+    const px = (x: number, y: number) => Array.from(ctx.getImageData(x, y, 1, 1).data);
+    // In grid pixels (scale 2) the element is 80×40: red left half, blue right half.
+    const draw = (...n: number[]) => {
+      ctx.reset();
+      try {
+        (ctx.drawElementImage as unknown as (...args: unknown[]) => unknown).call(ctx, a, ...n);
+      } catch (e) {
+        return `${(e as Error).name}: ${(e as Error).message}`;
+      }
+      return [px(10, 10), px(70, 10), px(90, 10)];
+    };
+    return {
+      negativeDestination: draw(80, 0, -80, 40),
+      negativeDestinationHeight: draw(0, 40, 80, -40),
+      zeroDestinationWidth: draw(0, 0, 0, 40),
+      zeroDestinationHeight: draw(0, 0, 80, 0),
+      negativeSource: draw(40, 0, -40, 20, 0, 0, 80, 40),
+      negativeSourcePart: draw(40, 0, -20, 20, 0, 0, 80, 40),
+      negativeBoth: draw(40, 0, -40, 20, 80, 0, -80, 40),
+      zeroSourceWidth: draw(0, 0, 0, 20, 0, 0, 80, 40),
+      zeroSourceHeight: draw(0, 0, 40, 0, 0, 0, 80, 40),
+    };
+  });
+  const red = [255, 0, 0, 255];
+  const blue = [0, 0, 255, 255];
+  const none = [0, 0, 0, 0];
+  expect(result).toEqual({
+    negativeDestination: [red, blue, none],
+    negativeDestinationHeight: [red, blue, none],
+    zeroDestinationWidth: [none, none, none],
+    zeroDestinationHeight: [none, none, none],
+    negativeSource: [red, blue, none],
+    // CSS px 20..40 of the element, stretched over grid px 0..80.
+    negativeSourcePart: [blue, blue, none],
+    negativeBoth: [red, blue, none],
+    zeroSourceWidth: [none, none, none],
+    zeroSourceHeight: [none, none, none],
+  });
+});
+
 test('reports changed elements after a style change and requestPaint', async ({ page }) => {
   const result = await page.evaluate(async (html) => {
     document.body.innerHTML = html;
