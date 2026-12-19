@@ -39,13 +39,23 @@ export interface InstallOptions {
   incremental?: boolean;
 }
 
+/**
+ * Which native HTML-in-Canvas API the browser has: `'current'` (the current
+ * spec's names, including `captureElementImage`), `'legacy'` (only the older
+ * origin-trial shape, as in Chrome trial or flag builds up to about 156), or
+ * `'none'`.
+ */
+export type NativeShape = 'current' | 'legacy' | 'none';
+
 export interface PolyfillStatus {
-  /** The browser implements the API itself. */
+  /** The browser implements the API itself, in either shape (see `nativeShape`). */
   readonly native: boolean;
   /** The polyfill is active. */
   readonly polyfilled: boolean;
+  /** Which native API the browser has. */
+  readonly nativeShape: NativeShape;
   readonly version: string;
-  /** Known gaps of the active implementation. Empty when native. */
+  /** Known gaps of the active implementation. Empty when the native API is current. */
   readonly limitations: readonly string[];
 }
 
@@ -62,24 +72,43 @@ const BASE_LIMITATIONS = [
   'Sending element images to workers needs @underglass/html-in-canvas-polyfill/messaging on the page (./auto and the script-tag build include it) and /worker in the worker; geometry updates from a worker do not reach the main thread.',
 ];
 
-const makeStatus = (native: boolean, polyfilled = false, limitations: readonly string[] = []): PolyfillStatus =>
-  Object.freeze({ native, polyfilled, version: VERSION, limitations });
+const LEGACY_LIMITATION =
+  'This browser has the older origin-trial HTML-in-Canvas API; the names of the current spec (such as captureElementImage, texElementSubImage2D and content="drawable") are missing, and the polyfill does not replace the native API.';
+
+const makeStatus = (
+  shape: NativeShape,
+  polyfilled = false,
+  limitations: readonly string[] = [],
+): PolyfillStatus =>
+  Object.freeze({ native: shape !== 'none', polyfilled, nativeShape: shape, version: VERSION, limitations });
 
 let installed = false;
-let status: PolyfillStatus = makeStatus(false);
+let status: PolyfillStatus = makeStatus('none');
+
+/**
+ * Which native API the browser has. `requestPaint` and `drawElementImage`
+ * existed in the origin trial too, so only `captureElementImage`, which the
+ * current spec adds, tells the current shape apart.
+ */
+function nativeShapeOf(): NativeShape {
+  if (
+    typeof HTMLCanvasElement === 'undefined' ||
+    typeof CanvasRenderingContext2D === 'undefined' ||
+    !('requestPaint' in HTMLCanvasElement.prototype) ||
+    !('drawElementImage' in CanvasRenderingContext2D.prototype)
+  ) {
+    return 'none';
+  }
+  return 'captureElementImage' in HTMLCanvasElement.prototype ? 'current' : 'legacy';
+}
 
 /** True when the browser implements the current HTML-in-Canvas API. */
 export function hasNativeSupport(): boolean {
-  return (
-    typeof HTMLCanvasElement !== 'undefined' &&
-    typeof CanvasRenderingContext2D !== 'undefined' &&
-    'requestPaint' in HTMLCanvasElement.prototype &&
-    'drawElementImage' in CanvasRenderingContext2D.prototype
-  );
+  return nativeShapeOf() === 'current';
 }
 
-function publish(native: boolean, polyfilled = false, limitations: readonly string[] = []): PolyfillStatus {
-  status = makeStatus(native, polyfilled, limitations);
+function publish(shape: NativeShape, polyfilled = false, limitations: readonly string[] = []): PolyfillStatus {
+  status = makeStatus(shape, polyfilled, limitations);
   if (typeof window !== 'undefined') {
     (window as unknown as Record<string, unknown>).HTMLInCanvasPolyfill = { ...status, install, uninstall, getStatus };
   }
@@ -88,21 +117,27 @@ function publish(native: boolean, polyfilled = false, limitations: readonly stri
 
 export function getStatus(): PolyfillStatus {
   if (status.polyfilled && snapshotsTaint() && !status.limitations.some((l) => l.includes('taint'))) {
-    status = makeStatus(status.native, true, [...status.limitations, 'Drawing snapshots taints the canvas in this browser.']);
+    status = makeStatus(status.nativeShape, true, [...status.limitations, 'Drawing snapshots taints the canvas in this browser.']);
   }
   return status;
 }
 
-/** Installs the polyfill unless the browser has native support. Idempotent. */
+/** A status for a browser left to its own native API. */
+const nativeStatus = (shape: NativeShape) => publish(shape, false, shape === 'legacy' ? [LEGACY_LIMITATION] : []);
+
+/**
+ * Installs the polyfill unless the browser has a native API, in either its
+ * current or its older origin-trial shape. Idempotent.
+ */
 export function install(options: InstallOptions = {}): PolyfillStatus {
   if (installed) return getStatus();
-  const native = hasNativeSupport();
-  if (native && !options.force) return publish(native);
+  const shape = nativeShapeOf();
+  if (shape !== 'none' && !options.force) return nativeStatus(shape);
   installed = true;
   snapshotSettings.incremental = options.incremental ?? true;
   patch();
   start();
-  return publish(native, true, BASE_LIMITATIONS);
+  return publish(shape, true, BASE_LIMITATIONS);
 }
 
 /** Removes the polyfill, moving canvas content back into each canvas. */
@@ -111,5 +146,5 @@ export function uninstall(): void {
   installed = false;
   stop();
   unpatch();
-  publish(hasNativeSupport());
+  nativeStatus(nativeShapeOf());
 }
