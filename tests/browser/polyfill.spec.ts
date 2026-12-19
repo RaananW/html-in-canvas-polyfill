@@ -22,8 +22,8 @@ test('lays the host over the canvas content box', async ({ page }) => {
       host: [hr.left - cr.left, hr.top - cr.top, hr.width, hr.height],
       child: [ar.left - cr.left, ar.top - cr.top],
       hidden: [getComputedStyle(host).opacity, getComputedStyle(host).filter],
-      // Element-level reads still see the canvas as the parent.
-      parent: [a.parentNode === host, a.parentElement === c],
+      // Moved children still report the canvas as their parent, as natively.
+      parent: [a.parentNode === c, a.parentElement === c],
       hit: document.elementFromPoint(cr.left + 10, cr.top + 10) === c,
     };
   }, BASIC);
@@ -53,6 +53,67 @@ test('uninstall restores canvas children and prototypes', async ({ page }) => {
   expect(result.children).toEqual(['a', 'b']);
   expect(result.hosts).toBe(0);
   expect(result.patched).toBe(false);
+});
+
+test('moved children report the canvas as parentNode, and child-list calls on the canvas reach the host', async ({ page }) => {
+  const result = await page.evaluate(async (html) => {
+    document.body.innerHTML = html;
+    const c = document.getElementById('c') as HTMLCanvasElement;
+    await new Promise((r) => c.addEventListener('paint', r, { once: true }));
+    const host = document.querySelector('[data-hic-host]') as HTMLElement;
+    const a = document.getElementById('a')!;
+    const b = document.getElementById('b')!;
+    const ids = () => Array.from(host.children).map((e) => e.id);
+    const r: Record<string, unknown> = { parent: [a.parentNode === c, b.parentNode === c] };
+
+    // Events still bubble through the host, the real parent.
+    let heard = false;
+    host.addEventListener('click', () => (heard = true), { once: true });
+    a.click();
+    r.heard = heard;
+
+    const x = document.createElement('div');
+    x.id = 'x';
+    x.setAttribute('drawable', '');
+    r.inserted = c.insertBefore(x, b) === x;
+    r.afterInsert = [ids(), x.parentNode === c];
+    const y = document.createElement('div');
+    y.id = 'y';
+    r.replaced = c.replaceChild(y, x) === x;
+    r.afterReplace = [ids(), y.parentNode === c, x.parentNode, Object.hasOwn(x, 'parentNode')];
+    // The common removal idiom, now that parentNode is the canvas.
+    r.removed = b.parentNode!.removeChild(b) === b;
+    r.afterRemove = [ids(), b.parentNode, Object.hasOwn(b, 'parentNode')];
+    // A node that is not a moved child still gets the native errors.
+    try {
+      c.removeChild(document.body);
+      r.foreign = 'no error';
+    } catch (e) {
+      r.foreign = (e as Error).name;
+    }
+    // Appending to the canvas still adopts the child into the host.
+    c.appendChild(b);
+    await new Promise((res) => c.addEventListener('paint', res, { once: true }));
+    r.readopted = [ids(), b.parentNode === c];
+    // Moving a child out of the host drops its shims.
+    document.body.append(a);
+    await Promise.resolve();
+    r.out = [a.parentNode === document.body, Object.hasOwn(a, 'parentNode'), Object.hasOwn(a, 'parentElement')];
+    return r;
+  }, BASIC);
+  expect(result).toEqual({
+    parent: [true, true],
+    heard: true,
+    inserted: true,
+    afterInsert: [['a', 'x', 'b'], true],
+    replaced: true,
+    afterReplace: [['a', 'y', 'b'], true, null, false],
+    removed: true,
+    afterRemove: [['a', 'y'], null, false],
+    foreign: 'NotFoundError',
+    readopted: [['a', 'y', 'b'], true],
+    out: [true, false, false],
+  });
 });
 
 test('snapshots text, borders and nested drawables', async ({ page }) => {

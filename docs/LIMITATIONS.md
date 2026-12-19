@@ -129,10 +129,15 @@ Consequences of the move:
   element or its id (`canvas > .item`, `#chart .item`) no longer match.
 - `canvas.children`, `firstElementChild`, `lastElementChild`,
   `childElementCount`, `querySelector()` and `querySelectorAll()` list the
-  moved children. A moved child's `parentElement` is the canvas, and
-  `closest()` from inside the host continues from the canvas, so
-  `el.closest('canvas')` finds it. Node-level reads (`childNodes`,
-  `firstChild`, `parentNode`, `contains()`) see the real tree.
+  moved children. A moved element's `parentNode` and `parentElement` are the
+  canvas, as natively, so engine checks such as `el.parentNode === canvas`
+  (three.js) pass. `closest()` from inside the host continues from the
+  canvas, so `el.closest('canvas')` finds it. Node-level reads on the canvas
+  (`childNodes`, `firstChild`, `contains()`) and on moved text nodes see the
+  real tree, and events travel through the host.
+- `canvas.insertBefore()`, `removeChild()` and `replaceChild()` act on the
+  host when the child or reference node is a moved child, so
+  `el.parentNode.removeChild(el)` keeps working.
 - Children are moved with `moveBefore()` where available, so focus, iframes
   and animations survive the move. Content moved into the canvas is adopted
   on the next mutation callback, or immediately when it's passed to

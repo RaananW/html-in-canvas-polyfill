@@ -6,6 +6,16 @@ only affect browsers without it.
 
 ## Unreleased
 
+### Fixed
+
+- **Moved children report the canvas as `parentNode`:** in auto mode a canvas
+  child moved into the host now reports the canvas as its `parentNode`, as it
+  already did for `parentElement`. three.js checks
+  `element.parentNode !== canvas` before each `HTMLTexture` upload; the check
+  failed every frame before, so nothing uploaded. `canvas.insertBefore()`,
+  `removeChild()` and `replaceChild()` now act on the host for moved
+  children, so `el.parentNode.removeChild(el)` keeps working.
+
 ### Tests
 
 - **Native support is left alone:** a new browser test in the `native`
