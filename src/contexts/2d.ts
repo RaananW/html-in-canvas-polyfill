@@ -8,12 +8,13 @@ import type { SnapshotRecord } from '../snapshot/record.js';
 import { type Ctx2D, drawOptions, drawRecord, notSource, parseDrawArgs } from './draw.js';
 import { gpuFail } from './webgpu.js';
 
+export const NO_PAINT_RECORD = 'No cached paint record for element.';
 
 /** Resolves the owning CanvasState for a drawable of `canvas`, throwing spec errors. */
 export function drawableState(canvas: HTMLCanvasElement, element: Element, allowUnadopted = false): CanvasState {
   const state = nearestState(element);
   // Content not yet moved into a host (same task as insertion) have no snapshot yet.
-  if (allowUnadopted && !state && canvas.contains(element)) throw invalidState('No cached paint record for element.');
+  if (allowUnadopted && !state && canvas.contains(element)) throw invalidState(NO_PAINT_RECORD);
   if (!state || state.canvas !== canvas) {
     throw invalidState('The element can only be drawn into its nearest ancestor <canvas>.');
   }
@@ -36,7 +37,7 @@ export function recordFor(canvas: unknown, source: unknown): SnapshotRecord {
 function committed(state: CanvasState, source: Element): SnapshotRecord {
   if (!state.isDrawable(source)) throw invalidState('The element does not have the drawable attribute.');
   const record = state.snapshots.get(source);
-  if (!record) throw invalidState('No cached paint record for element.');
+  if (!record) throw invalidState(NO_PAINT_RECORD);
   return record;
 }
 
@@ -53,7 +54,7 @@ export function gpuRecordFor(_queue: unknown, source: unknown): SnapshotRecord {
   const state = nearestState(source);
   // Content not yet moved into a host (same task as insertion) have no snapshot yet.
   if (!state && source.closest('canvas')) {
-    throw invalidState('No cached paint record for element.');
+    throw invalidState(NO_PAINT_RECORD);
   }
   if (!state) throw gpuFail('Only children of a <canvas content=drawable> can be drawn.');
   return committed(state, source);

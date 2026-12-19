@@ -1,4 +1,4 @@
-import { drawableState, drawElementImage, gpuRecordFor, recordFor } from './contexts/2d.js';
+import { drawableState, drawElementImage, gpuRecordFor, NO_PAINT_RECORD, recordFor } from './contexts/2d.js';
 import { notSource } from './contexts/draw.js';
 import { texElementSubImage2DWith } from './contexts/webgl.js';
 import { drawElementImageToTextureWith } from './contexts/webgpu.js';
@@ -113,9 +113,13 @@ export function patch(): void {
     if (source instanceof ElementImage) return defaultSize(imageRecordFor(source, this));
     if (!isElement(source)) throw notSource();
     const state = nearestState(source);
+    // Content not yet moved into a host (same task as insertion) has no snapshot yet.
+    if (!state && this.contains(source)) throw invalidState(NO_PAINT_RECORD);
     if (!state || state.canvas !== this) {
       throw invalidState('The element is not a descendant of this <canvas>.');
     }
+    // As natively, a drawable has no default size before its first paint.
+    if (state.isDrawable(source) && !state.snapshots.has(source)) throw invalidState(NO_PAINT_RECORD);
     const { scaleX, scaleY } = state.measure();
     const { width, height } = elementBoxSize(source);
     return { width: width * scaleX, height: height * scaleY };
