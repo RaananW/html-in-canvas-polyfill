@@ -19,7 +19,7 @@ raised:
 
 - **Drawing model.** The snapshot is drawn with `drawImage`, so the context's
   transform, `globalAlpha`, shadows, clip and `filter` apply to it as to any
-  image. Tested against native.
+  image, as natively. Tested against native.
 - **`transform-origin`.** A drawable's own CSS transform, about any origin, isn't
   drawn (tested against native). The geometry a 2D draw sets is
   `ctx · translate(d) · scale(dsize / ssize) · translate(−s)`, with no
@@ -32,8 +32,11 @@ raised:
   destination size is mirrored, so a point inside the element hits its mirror
   image. A zero source size leaves the previous geometry in place, and a zero
   destination size collapses it.
-- **What a snapshot holds.** The drawable's own `opacity` and `filter` are drawn.
-  Those of an ancestor inside the canvas are not. Tested against native.
+- **What a snapshot holds.** The drawable's own `opacity` and `filter` are drawn
+  (tested against native). Gap, possibly: those of an ancestor inside the canvas
+  are not. That case is tested on the polyfill only, because native Chromium's
+  renderer crashed on a page with a drawable inside such an ancestor, so what
+  native draws there is not known.
 - **Nested canvases.** The review says nested canvases are a frame stale
   natively. In the polyfill they are staler: a `<canvas>` inside a drawable is
   copied only when something else takes a new snapshot (see

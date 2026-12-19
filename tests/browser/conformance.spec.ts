@@ -791,36 +791,48 @@ test("a drawable's own transform and transform-origin are not drawn", async ({ p
   expect(result.centre).toEqual([red, red, none, none]);
 });
 
-// Compared with native Chromium. What a snapshot holds of effects: the
-// drawable's own opacity and filter are drawn; those of an ancestor inside the
-// canvas are not.
-test("a snapshot holds the drawable's own opacity and filter, not an ancestor's", async ({ page }) => {
-  const result = await page.evaluate(async () => {
-    const box = 'width:40px;height:20px;background:rgb(255,0,0)';
-    document.body.innerHTML = `
-      <canvas id="c" width="400" height="200" content="drawable">
-        <div id="own" drawable style="${box};opacity:0.5;filter:invert(1)"></div>
-        <div style="opacity:0.5;filter:invert(1)"><div id="inner" drawable style="${box}"></div></div>
-      </canvas>`;
-    const c = document.getElementById('c') as HTMLCanvasElement;
-    await new Promise((r) => c.addEventListener('paint', r, { once: true }));
-    const ctx = c.getContext('2d', { willReadFrequently: true })!;
-    const draw = (id: string) => {
-      ctx.reset();
+// What a snapshot holds of effects. Draws one drawable at the origin and reads
+// a pixel in its middle (an error's name if the draw throws).
+async function drawnEffects(page: import('@playwright/test').Page, markup: string, id: string) {
+  return page.evaluate(
+    async ({ markup, id }) => {
+      document.body.innerHTML = `<canvas id="c" width="400" height="200" content="drawable">${markup}</canvas>`;
+      const c = document.getElementById('c') as HTMLCanvasElement;
+      await new Promise((r) => c.addEventListener('paint', r, { once: true }));
+      const ctx = c.getContext('2d', { willReadFrequently: true })!;
       try {
         ctx.drawElementImage(document.getElementById(id)!, 0, 0);
       } catch (e) {
         return `${(e as Error).name}`;
       }
       return Array.from(ctx.getImageData(40, 20, 1, 1).data);
-    };
-    return { own: draw('own'), inner: draw('inner') };
-  });
+    },
+    { markup, id },
+  );
+}
+
+const EFFECT_BOX = 'width:40px;height:20px;background:rgb(255,0,0)';
+
+// Compared with native Chromium. The drawable's own opacity and filter are drawn.
+test("a snapshot holds the drawable's own opacity and filter", async ({ page }) => {
+  const own = (await drawnEffects(page, `<div id="own" drawable style="${EFFECT_BOX};opacity:0.5;filter:invert(1)"></div>`, 'own')) as number[];
   // Inverted red is cyan; opacity 0.5 halves alpha.
-  const own = result.own as number[];
   expect(own.slice(0, 3).map((v) => Math.round(v / 8))).toEqual([0, 32, 32]);
   expect(Math.abs(own[3]! - 128)).toBeLessThanOrEqual(2);
-  expect(result.inner).toEqual([255, 0, 0, 255]);
+});
+
+// Polyfill only. The opacity and filter of an ancestor inside the canvas are
+// left out of the snapshot. Native Chromium is not compared: its renderer
+// crashed ("Target crashed") on this page in CI, with the CanvasDrawElement
+// flag. See "Spec status" in docs/LIMITATIONS.md.
+test("a snapshot leaves out an ancestor's opacity and filter (polyfill only)", async ({ page }, info) => {
+  test.skip(info.project.name === 'native', 'native Chromium crashes on this page');
+  const inner = await drawnEffects(
+    page,
+    `<div style="opacity:0.5;filter:invert(1)"><div id="inner" drawable style="${EFFECT_BOX}"></div></div>`,
+    'inner',
+  );
+  expect(inner).toEqual([255, 0, 0, 255]);
 });
 
 // Polyfill only, not compared with native Chromium. Natively a canvas nested in
