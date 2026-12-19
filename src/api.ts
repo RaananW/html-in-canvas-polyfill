@@ -1,6 +1,6 @@
-import { drawableState, drawElementImage, gpuRecordFor, NO_PAINT_RECORD, recordFor } from './contexts/2d.js';
+import { drawableState, drawElementImage, gpuRecordFor, legacyRecordFor, NO_PAINT_RECORD, recordFor } from './contexts/2d.js';
 import { notSource } from './contexts/draw.js';
-import { texElementSubImage2DWith } from './contexts/webgl.js';
+import { texElementImage2DWith, texElementSubImage2DWith } from './contexts/webgl.js';
 import { drawElementImageToTextureWith } from './contexts/webgpu.js';
 import { define, method, restoreAll } from './define.js';
 import { elementBoxSize, HOST_ATTR, invalidState, isElement } from './dom.js';
@@ -154,8 +154,11 @@ export function patch(): void {
     method(OffscreenCanvasRenderingContext2D.prototype, 'drawElementImage', drawElementImage);
   }
   const texElementSubImage2D = texElementSubImage2DWith(recordFor);
+  const texElementImage2D = texElementImage2DWith(legacyRecordFor);
   for (const gl of [globalThis.WebGLRenderingContext, globalThis.WebGL2RenderingContext]) {
-    if (gl) method(gl.prototype, 'texElementSubImage2D', texElementSubImage2D);
+    if (!gl) continue;
+    method(gl.prototype, 'texElementSubImage2D', texElementSubImage2D);
+    method(gl.prototype, 'texElementImage2D', texElementImage2D);
   }
   if (typeof GPUQueue !== 'undefined') {
     method(GPUQueue.prototype, 'drawElementImageToTexture', drawElementImageToTextureWith(gpuRecordFor));

@@ -47,6 +47,7 @@ test('uninstall restores canvas children and prototypes', async ({ page }) => {
       patched:
         'drawElementImage' in CanvasRenderingContext2D.prototype ||
         'texElementSubImage2D' in WebGL2RenderingContext.prototype ||
+        'texElementImage2D' in WebGL2RenderingContext.prototype ||
         (typeof GPUQueue !== 'undefined' && 'drawElementImageToTexture' in GPUQueue.prototype),
     };
   }, BASIC);
@@ -178,6 +179,74 @@ test('getElementImageDefaultSize returns grid pixels', async ({ page }) => {
     { width: 100, height: 40 },
     { width: 100, height: 40 },
   ]);
+});
+
+test('legacy texElementImage2D: both shapes, layoutsubtree canvases, and no upload before the first snapshot', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    document.body.innerHTML = `
+      <canvas id="c" width="400" height="200" layoutsubtree><div id="a" style="width:50px;height:20px;background:rgb(255,0,0)"></div></canvas>
+      <canvas id="p" width="400" height="200"></canvas>`;
+    const c = document.getElementById('c') as HTMLCanvasElement;
+    const a = document.getElementById('a')!;
+    await new Promise((r) => c.addEventListener('paint', r, { once: true }));
+    type Legacy = WebGL2RenderingContext & { texElementImage2D(...args: unknown[]): void };
+    const gl = c.getContext('webgl2') as Legacy;
+    const fb = gl.createFramebuffer();
+    /** Uploads into a new texture, then reads its size and a pixel. */
+    const upload = (...args: unknown[]) => {
+      const texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      try {
+        gl.texElementImage2D(...args);
+      } catch (e) {
+        return `${(e as Error).name}`;
+      }
+      const error = gl.getError();
+      const fits = (x: number, y: number) => {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+        return gl.getError() === gl.NO_ERROR;
+      };
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+      const pixel = new Uint8Array(4);
+      gl.readPixels(10, 10, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      let width = 0;
+      let height = 0;
+      while (width < 1024 && fits(width, 0)) width++;
+      while (height < 1024 && fits(0, height)) height++;
+      return { error, size: [width, height], pixel: Array.from(pixel) };
+    };
+    const r: Record<string, unknown> = { length: gl.texElementImage2D.length };
+    r.short = upload(gl.TEXTURE_2D, gl.RGBA8, a);
+    r.long = upload(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, a);
+    // Added and adopted, but not yet snapshotted: the texture is left alone.
+    const b = document.createElement('div');
+    b.style.cssText = 'width:30px;height:30px;background:rgb(0,0,255)';
+    c.appendChild(b);
+    await Promise.resolve();
+    r.pending = upload(gl.TEXTURE_2D, gl.RGBA8, b);
+    r.tooFew = upload(gl.TEXTURE_2D, gl.RGBA8);
+    r.notChild = upload(gl.TEXTURE_2D, gl.RGBA8, document.body);
+    const p = document.getElementById('p') as HTMLCanvasElement;
+    const pgl = p.getContext('webgl2') as Legacy;
+    try {
+      pgl.texElementImage2D(pgl.TEXTURE_2D, pgl.RGBA8, a);
+      r.plainCanvas = 'no error';
+    } catch (e) {
+      r.plainCanvas = (e as Error).name;
+    }
+    return r;
+  });
+  expect(result).toEqual({
+    length: 3,
+    short: { error: 0, size: [100, 40], pixel: [255, 0, 0, 255] },
+    long: { error: 0, size: [100, 40], pixel: [255, 0, 0, 255] },
+    pending: { error: 0, size: [0, 0], pixel: [0, 0, 0, 0] },
+    tooFew: 'TypeError',
+    notChild: 'InvalidStateError',
+    plainCanvas: 'InvalidStateError',
+  });
 });
 
 test('the script build installs and reports status', async ({ page }) => {

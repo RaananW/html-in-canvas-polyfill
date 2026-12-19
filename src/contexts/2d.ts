@@ -23,14 +23,29 @@ export function drawableState(canvas: HTMLCanvasElement, element: Element, allow
 }
 
 /** Resolves the snapshot to draw, throwing the errors the spec requires. */
-export function recordFor(canvas: unknown, source: unknown): SnapshotRecord {
+export function recordFor(canvas: unknown, source: unknown, legacy = false): SnapshotRecord {
   // An OffscreenCanvas stands for the canvas it was transferred from.
   if (source instanceof ElementImage) return imageRecordFor(source, canvasOf(canvas));
   if (!isElement(source)) throw notSource();
-  if (!(canvas instanceof HTMLCanvasElement) || canvas.content !== 'drawable') {
+  // The legacy texElementImage2D also accepts a `layoutsubtree` canvas.
+  if (!(canvas instanceof HTMLCanvasElement) || (canvas.content !== 'drawable' && !(legacy && canvas.hasAttribute('layoutsubtree')))) {
     throw invalidState('DrawElementImage requires the canvas to have the content=drawable attribute.');
   }
   return committed(drawableState(canvas, source, true), source);
+}
+
+/**
+ * For the legacy `texElementImage2D`: as `recordFor`, but also accepts a
+ * `layoutsubtree` canvas, and gives null while `source` waits for its first
+ * snapshot.
+ */
+export function legacyRecordFor(canvas: unknown, source: unknown): SnapshotRecord | null {
+  try {
+    return recordFor(canvas, source, true);
+  } catch (e) {
+    if (e instanceof DOMException && e.message === NO_PAINT_RECORD) return null;
+    throw e;
+  }
 }
 
 /** The committed snapshot of `source`, a drawable of `state`. */

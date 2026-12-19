@@ -17,11 +17,30 @@ async function run(page: Page, engine: string) {
     const gl = canvas.getContext('webgl2')!;
     const image = document.createElement('div');
     image.style.cssText = 'width:50px;height:20px;background:rgb(255,0,0)';
+    type Legacy = WebGL2RenderingContext & { texElementImage2D(target: number, internalformat: number, element: Element): void };
+    const legacy = gl as Legacy;
     const texture = gl.createTexture();
     const errors: string[] = [];
     let needsUpdate = true;
 
-    // three.js dev (after r187), WebGLTextures.uploadTexture for an HTMLTexture.
+    // three.js r187, WebGLTextures.uploadTexture for an HTMLTexture.
+    const r187 = () => {
+      if (!('texElementImage2D' in gl)) return 'unsupported';
+      if (!canvas.hasAttribute('layoutsubtree')) canvas.setAttribute('layoutsubtree', 'true');
+      if (image.parentNode !== canvas) {
+        canvas.appendChild(image);
+        canvas.onpaint = (event) => {
+          if (event.changedElements.includes(image)) needsUpdate = true;
+        };
+        canvas.requestPaint();
+        return 'appended';
+      }
+      if (legacy.texElementImage2D.length !== 3) return 'wrong shape';
+      legacy.texElementImage2D(gl.TEXTURE_2D, gl.RGBA8, image);
+      return 'uploaded';
+    };
+
+    // three.js dev (after r187), the same function.
     const dev = () => {
       if (typeof gl.texElementSubImage2D !== 'function') return 'unsupported';
       if (canvas.getAttribute('content') !== 'drawable') canvas.setAttribute('content', 'drawable');
@@ -69,7 +88,7 @@ async function run(page: Page, engine: string) {
       return 'uploaded';
     };
 
-    const step = { dev, playcanvas }[engine as 'dev']!;
+    const step = { r187, dev, playcanvas }[engine as 'r187']!;
     const steps: string[] = [];
     let painted = false;
     canvas.addEventListener('paint', () => (painted = true));
@@ -106,6 +125,15 @@ async function run(page: Page, engine: string) {
     return { steps, errors, pixel: Array.from(pixel), size, parentIsCanvas: image.parentNode === canvas };
   }, engine);
 }
+
+test('three.js r187 HTMLTexture uploads through the legacy texElementImage2D', async ({ page }) => {
+  const r = await run(page, 'r187');
+  expect(r.errors).toEqual([]);
+  expect(r.steps.at(-1)).toBe('uploaded');
+  expect(r.parentIsCanvas).toBe(true);
+  expect(r.pixel).toEqual([255, 0, 0, 255]);
+  expect(r.size).toEqual([100, 40]);
+});
 
 test('three.js dev HTMLTexture uploads through texElementSubImage2D', async ({ page }) => {
   const r = await run(page, 'dev');

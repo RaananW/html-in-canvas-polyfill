@@ -63,7 +63,8 @@ found against native Chromium is listed here first and fixed separately.
 | `OffscreenCanvas.getElementImageDefaultSize` | Full, in workers too (Canary 159 has it; Chromium 156 doesn't). |
 | `WebGLRenderingContext` / `WebGL2RenderingContext` `.texElementSubImage2D` | Main thread and workers with the worker entry. RGBA/UNSIGNED_BYTE uploads only (see [WebGL and WebGPU](#webgl-and-webgpu)). |
 | `GPUQueue.drawElementImageToTexture` | Main thread and workers with the worker entry. Full otherwise, including source rectangles, `size`, `premultipliedAlpha`, and color formats that `copyExternalImageToTexture` accepts. |
-| Legacy `texElementImage2D`, `GPUQueue.copyElementImageToTexture` | Not provided. Native Chromium 156 has them with shapes that differ from the explainer. |
+| Legacy `texElementImage2D` | Main thread only, for engines released against Chromium 138–156, such as three.js r187. Both shapes: `(target, internalformat, element)` and `(target, level, internalformat, format, type, element)`. Accepts `layoutsubtree` canvases, and leaves the texture unchanged until the element's first snapshot (see [WebGL and WebGPU](#webgl-and-webgpu)). Native Chromium 158 no longer has it; the polyfill does nothing there, so such engines don't upload in it. |
+| `GPUQueue.copyElementImageToTexture` | Not provided. Native Chromium 156 has it with a shape that differs from the explainer. |
 
 ### Negative and zero sizes in `drawElementImage`
 
@@ -216,6 +217,13 @@ Chromium.
   texture must have an RGBA8 or SRGB8_ALPHA8 format. Native Chromium also
   accepts RGBA16F and RGBA32F textures. `UNPACK_FLIP_Y_WEBGL` and
   `UNPACK_PREMULTIPLY_ALPHA_WEBGL` apply. Out-of-range uploads set `INVALID_VALUE`, as in native Chromium.
+- The legacy `texElementImage2D` allocates the texture at the element's
+  default size and fills it with `texImage2D(…, canvas)`, so the
+  `UNPACK_*` flags apply too. The 3-argument shape uploads RGBA/UNSIGNED_BYTE
+  into the internal format it's given. Snapshots arrive a few frames after an
+  element is added, later than native paint records, so until the first one
+  the call leaves the texture unchanged rather than throw. The `paint` event
+  that follows says when to upload again; three.js r187 waits for it.
 - `drawElementImageToTexture` uses `copyExternalImageToTexture`, so the
   texture needs `COPY_DST` and `RENDER_ATTACHMENT` usage. Missing usage or an
   out-of-range copy is a WebGPU validation error, not an exception. Like
