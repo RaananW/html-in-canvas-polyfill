@@ -114,8 +114,11 @@ build, and `--external` for the Underglass demos. Each snapshot is also an
 panel.
 
 The Playwright project `native` runs the conformance tests against Chromium
-with `--enable-blink-features=CanvasDrawElement`. The other projects run the
-same tests against the polyfill. When Chrome Canary is installed (macOS
+with `--enable-blink-features=CanvasDrawElement`, and checks that `install()`
+leaves the native API in place. The other projects run the same tests against
+the polyfill. Chrome 157 ships HTML-in-Canvas, so the flag is needed only while
+Playwright's bundled Chromium is older than 157. Once it is 157 or later, empty
+`NATIVE_FLAGS` in `tests/browser/helpers.ts` to drop the flag. When Chrome Canary is installed (macOS
 default path, or set `CANARY_PATH`), the `canary` project runs Underglass and
 the WICG jelly slider on the full native API and compares each with the
 polyfill in the same browser.
@@ -125,7 +128,8 @@ polyfill in the same browser.
 - Implement the spec API surface: `content="drawable"`, `drawable`, `paint` /
   `requestPaint()`, `drawElementImage`, `captureElementImage`,
   `texElementSubImage2D`, `drawElementImageToTexture`, and element geometry.
-- Never override native support.
+- Never override native support. Chrome 157 and later have it, and the
+  `native` test project checks that `install()` leaves it alone.
 - Work with any engine or plain 2D canvas, WebGL and WebGPU.
 - Keep limitations explicit. They're listed in
   [docs/LIMITATIONS.md](docs/LIMITATIONS.md).

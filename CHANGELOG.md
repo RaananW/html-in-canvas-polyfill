@@ -4,6 +4,17 @@ All notable changes to `@underglass/html-in-canvas-polyfill`. The polyfill
 does nothing in browsers with native HTML-in-Canvas support, so these changes
 only affect browsers without it.
 
+## Unreleased
+
+### Tests
+
+- **Native support is left alone:** a new browser test in the `native`
+  project checks that `install()` without `force` reports `native: true` and
+  `polyfilled: false`, and that the browser's own `drawElementImage` and
+  `requestPaint` are unchanged. The flag that turns on the native API in
+  Playwright's Chromium is now one constant, `NATIVE_FLAGS`, to empty once the
+  bundled Chromium is 157 or later.
+
 ## 1.1.0 (2026-12-15)
 
 ### Performance
