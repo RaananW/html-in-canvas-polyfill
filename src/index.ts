@@ -59,8 +59,7 @@ const BASE_LIMITATIONS = [
   'Hit testing uses CSS transforms and clip-path on the live elements; ancestor clips and perspective are not undone.',
   'Events from drawn elements bubble through the sibling host, not through the canvas.',
   'WebGL texElementSubImage2D uploads RGBA/UNSIGNED_BYTE data, so it needs an RGBA8 or SRGB8_ALPHA8 texture.',
-  'Snapshots leave out the opacity and filter of ancestors inside the canvas, and top-layer descendants (dialog, popover) are not handled.',
-  'A drawElementImage with a negative destination size mirrors the hit region, while the pixels are drawn unmirrored.',
+  'Spec gaps: ancestor opacity/filter, top layer, negative draw sizes (see LIMITATIONS.md).',
   'Sending element images to workers needs @underglass/html-in-canvas-polyfill/messaging on the page (./auto and the script-tag build include it) and /worker in the worker; geometry updates from a worker do not reach the main thread.',
 ];
 
