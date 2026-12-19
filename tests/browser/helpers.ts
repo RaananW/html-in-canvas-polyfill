@@ -1,6 +1,13 @@
 /// <reference types="node" />
 import { expect, type Page } from '@playwright/test';
 
+/**
+ * Flags that turn on native HTML-in-Canvas in Playwright's bundled Chromium,
+ * for the `native` project and the WICG reference browser. Chrome 157 ships the
+ * API, so make this empty once the bundled Chromium is 157 or later.
+ */
+export const NATIVE_FLAGS: readonly string[] = ['--enable-blink-features=CanvasDrawElement'];
+
 /** Loads the fixture, forcing the polyfill unless running against native Chromium. `query` adds fixture options (`messaging`, `full`). */
 export async function load(page: Page, native: boolean, query = ''): Promise<void> {
   const params = [native ? '' : 'force', query].filter(Boolean).join('&');

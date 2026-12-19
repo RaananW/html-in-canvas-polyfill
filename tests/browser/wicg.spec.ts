@@ -1,6 +1,6 @@
 /// <reference types="node" />
 import { chromium, devices, expect, test, type Browser, type Page } from '@playwright/test';
-import { mismatch } from './helpers';
+import { mismatch, NATIVE_FLAGS } from './helpers';
 
 // The WICG demos in examples/wicg, served unmodified with the polyfill
 // injected. Polyfilled renders are compared against native Chromium.
@@ -97,7 +97,7 @@ for (const demo of DEMOS) {
       return;
     }
 
-    reference ??= await chromium.launch({ channel: 'chromium', args: ['--enable-blink-features=CanvasDrawElement'] });
+    reference ??= await chromium.launch({ channel: 'chromium', args: [...NATIVE_FLAGS] });
     const context = await reference.newContext({
       ...devices['Desktop Chrome'],
       baseURL,

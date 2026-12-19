@@ -1,7 +1,7 @@
 import { resetUploadScratch } from './contexts/upload.js';
-import { HOST_ATTR, isElement } from './dom.js';
+import { HOST_ATTR, isElement, realParent } from './dom.js';
 import { GEOMETRY_ATTR } from './geometry/state.js';
-import { CanvasState, nearestState, stateForHost } from './host/canvas-state.js';
+import { CanvasState, nearestState, shimParent, stateForHost, unshimParent } from './host/canvas-state.js';
 import { resetCaches } from './snapshot/serializer.js';
 
 const states = new Map<HTMLCanvasElement, CanvasState>();
@@ -167,8 +167,10 @@ function onMutations(records: MutationRecord[]): void {
               state.isDrawable(node) ||
               (node.firstElementChild ? hasShadow || !!node.querySelector('[drawable]') : !!node.shadowRoot);
           }
-          if (hostState?.mode === 'auto' && node.parentNode !== target) {
-            delete (node as unknown as Record<string, unknown>).parentElement;
+          if (hostState?.mode === 'auto') {
+            // Nodes put straight into the host count as moved canvas children too.
+            if (realParent(node) === target) shimParent(node, hostState.canvas, target as HTMLElement);
+            else unshimParent(node);
           }
           if (isStyleNode(node)) globalStyle = true;
           if (node.isConnected) scan(node);

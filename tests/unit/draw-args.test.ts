@@ -44,6 +44,24 @@ describe('toDrawImageArgs', () => {
   it('maps the source rect and keeps an explicit destination', () => {
     expect(toDrawImageArgs(record, [10, 5, 20, 10, 1, 2, 3, 4])).toEqual([20, 10, 40, 20, 1, 2, 3, 4]);
   });
+
+  // drawImage() normalises negative rectangles and draws nothing for empty
+  // ones, which is what drawElementImage() asks for, so sizes pass through.
+  it('passes negative and zero destination sizes through', () => {
+    expect(toDrawImageArgs(record, [100, 40, -100, -40])).toEqual([100, 40, -100, -40]);
+    expect(toDrawImageArgs(record, [5, 6, 0, 8])).toEqual([5, 6, 0, 8]);
+    expect(toDrawImageArgs(record, [5, 6, 7, 0])).toEqual([5, 6, 7, 0]);
+  });
+
+  it('maps negative and zero source sizes and keeps an explicit destination', () => {
+    expect(toDrawImageArgs(record, [50, 20, -50, -20, 0, 0, 100, 40])).toEqual([100, 40, -100, -40, 0, 0, 100, 40]);
+    expect(toDrawImageArgs(record, [0, 0, 0, 10, 0, 0, 100, 40])).toEqual([0, 0, 0, 20, 0, 0, 100, 40]);
+    expect(toDrawImageArgs(record, [0, 0, 25, 0, 0, 0, 100, 40])).toEqual([0, 0, 50, 0, 0, 0, 100, 40]);
+  });
+
+  it('defaults an empty source to an empty destination', () => {
+    expect(toDrawImageArgs(record, [0, 0, 0, 0, 5, 6])).toEqual([0, 0, 0, 0, 5, 6, 0, 0]);
+  });
 });
 
 describe('uploadRegion', () => {

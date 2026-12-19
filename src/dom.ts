@@ -13,8 +13,20 @@ export const isTextInput = (el: unknown): el is HTMLInputElement | HTMLTextAreaE
 /** The unpatched `getComputedStyle`: the polyfill reads its own geometry rules. */
 export const computedStyle: typeof getComputedStyle = globalThis.getComputedStyle?.bind(globalThis);
 
+const nativeParentNode = typeof Node === 'undefined' ? undefined : Object.getOwnPropertyDescriptor(Node.prototype, 'parentNode')!.get!;
+
+/**
+ * `parentNode` as the DOM has it. Children moved into an auto-mode host
+ * report the canvas as their `parentNode`; the polyfill's own walks need the
+ * host.
+ */
+export function realParent(node: Node): ParentNode | null {
+  return nativeParentNode ? (nativeParentNode.call(node) as ParentNode | null) : node.parentNode;
+}
+
 export function composedParent(node: Node): Node | null {
-  return node.parentNode instanceof ShadowRoot ? node.parentNode.host : node.parentNode;
+  const parent = realParent(node);
+  return parent instanceof ShadowRoot ? parent.host : parent;
 }
 
 export function isElement(node: unknown): node is Element {

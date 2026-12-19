@@ -8,12 +8,13 @@ import type { SnapshotRecord } from '../snapshot/record.js';
 import { type Ctx2D, drawOptions, drawRecord, notSource, parseDrawArgs } from './draw.js';
 import { gpuFail } from './webgpu.js';
 
+export const NO_PAINT_RECORD = 'No cached paint record for element.';
 
 /** Resolves the owning CanvasState for a drawable of `canvas`, throwing spec errors. */
 export function drawableState(canvas: HTMLCanvasElement, element: Element, allowUnadopted = false): CanvasState {
   const state = nearestState(element);
   // Content not yet moved into a host (same task as insertion) have no snapshot yet.
-  if (allowUnadopted && !state && canvas.contains(element)) throw invalidState('No cached paint record for element.');
+  if (allowUnadopted && !state && canvas.contains(element)) throw invalidState(NO_PAINT_RECORD);
   if (!state || state.canvas !== canvas) {
     throw invalidState('The element can only be drawn into its nearest ancestor <canvas>.');
   }
@@ -22,21 +23,36 @@ export function drawableState(canvas: HTMLCanvasElement, element: Element, allow
 }
 
 /** Resolves the snapshot to draw, throwing the errors the spec requires. */
-export function recordFor(canvas: unknown, source: unknown): SnapshotRecord {
+export function recordFor(canvas: unknown, source: unknown, legacy = false): SnapshotRecord {
   // An OffscreenCanvas stands for the canvas it was transferred from.
   if (source instanceof ElementImage) return imageRecordFor(source, canvasOf(canvas));
   if (!isElement(source)) throw notSource();
-  if (!(canvas instanceof HTMLCanvasElement) || canvas.content !== 'drawable') {
+  // The legacy texElementImage2D also accepts a `layoutsubtree` canvas.
+  if (!(canvas instanceof HTMLCanvasElement) || (canvas.content !== 'drawable' && !(legacy && canvas.hasAttribute('layoutsubtree')))) {
     throw invalidState('DrawElementImage requires the canvas to have the content=drawable attribute.');
   }
   return committed(drawableState(canvas, source, true), source);
+}
+
+/**
+ * For the legacy `texElementImage2D`: as `recordFor`, but also accepts a
+ * `layoutsubtree` canvas, and gives null while `source` waits for its first
+ * snapshot.
+ */
+export function legacyRecordFor(canvas: unknown, source: unknown): SnapshotRecord | null {
+  try {
+    return recordFor(canvas, source, true);
+  } catch (e) {
+    if (e instanceof DOMException && e.message === NO_PAINT_RECORD) return null;
+    throw e;
+  }
 }
 
 /** The committed snapshot of `source`, a drawable of `state`. */
 function committed(state: CanvasState, source: Element): SnapshotRecord {
   if (!state.isDrawable(source)) throw invalidState('The element does not have the drawable attribute.');
   const record = state.snapshots.get(source);
-  if (!record) throw invalidState('No cached paint record for element.');
+  if (!record) throw invalidState(NO_PAINT_RECORD);
   return record;
 }
 
@@ -53,7 +69,7 @@ export function gpuRecordFor(_queue: unknown, source: unknown): SnapshotRecord {
   const state = nearestState(source);
   // Content not yet moved into a host (same task as insertion) have no snapshot yet.
   if (!state && source.closest('canvas')) {
-    throw invalidState('No cached paint record for element.');
+    throw invalidState(NO_PAINT_RECORD);
   }
   if (!state) throw gpuFail('Only children of a <canvas content=drawable> can be drawn.');
   return committed(state, source);

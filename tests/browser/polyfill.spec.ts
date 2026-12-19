@@ -22,8 +22,8 @@ test('lays the host over the canvas content box', async ({ page }) => {
       host: [hr.left - cr.left, hr.top - cr.top, hr.width, hr.height],
       child: [ar.left - cr.left, ar.top - cr.top],
       hidden: [getComputedStyle(host).opacity, getComputedStyle(host).filter],
-      // Element-level reads still see the canvas as the parent.
-      parent: [a.parentNode === host, a.parentElement === c],
+      // Moved children still report the canvas as their parent, as natively.
+      parent: [a.parentNode === c, a.parentElement === c],
       hit: document.elementFromPoint(cr.left + 10, cr.top + 10) === c,
     };
   }, BASIC);
@@ -47,12 +47,74 @@ test('uninstall restores canvas children and prototypes', async ({ page }) => {
       patched:
         'drawElementImage' in CanvasRenderingContext2D.prototype ||
         'texElementSubImage2D' in WebGL2RenderingContext.prototype ||
+        'texElementImage2D' in WebGL2RenderingContext.prototype ||
         (typeof GPUQueue !== 'undefined' && 'drawElementImageToTexture' in GPUQueue.prototype),
     };
   }, BASIC);
   expect(result.children).toEqual(['a', 'b']);
   expect(result.hosts).toBe(0);
   expect(result.patched).toBe(false);
+});
+
+test('moved children report the canvas as parentNode, and child-list calls on the canvas reach the host', async ({ page }) => {
+  const result = await page.evaluate(async (html) => {
+    document.body.innerHTML = html;
+    const c = document.getElementById('c') as HTMLCanvasElement;
+    await new Promise((r) => c.addEventListener('paint', r, { once: true }));
+    const host = document.querySelector('[data-hic-host]') as HTMLElement;
+    const a = document.getElementById('a')!;
+    const b = document.getElementById('b')!;
+    const ids = () => Array.from(host.children).map((e) => e.id);
+    const r: Record<string, unknown> = { parent: [a.parentNode === c, b.parentNode === c] };
+
+    // Events still bubble through the host, the real parent.
+    let heard = false;
+    host.addEventListener('click', () => (heard = true), { once: true });
+    a.click();
+    r.heard = heard;
+
+    const x = document.createElement('div');
+    x.id = 'x';
+    x.setAttribute('drawable', '');
+    r.inserted = c.insertBefore(x, b) === x;
+    r.afterInsert = [ids(), x.parentNode === c];
+    const y = document.createElement('div');
+    y.id = 'y';
+    r.replaced = c.replaceChild(y, x) === x;
+    r.afterReplace = [ids(), y.parentNode === c, x.parentNode, Object.hasOwn(x, 'parentNode')];
+    // The common removal idiom, now that parentNode is the canvas.
+    r.removed = b.parentNode!.removeChild(b) === b;
+    r.afterRemove = [ids(), b.parentNode, Object.hasOwn(b, 'parentNode')];
+    // A node that is not a moved child still gets the native errors.
+    try {
+      c.removeChild(document.body);
+      r.foreign = 'no error';
+    } catch (e) {
+      r.foreign = (e as Error).name;
+    }
+    // Appending to the canvas still adopts the child into the host.
+    c.appendChild(b);
+    await new Promise((res) => c.addEventListener('paint', res, { once: true }));
+    r.readopted = [ids(), b.parentNode === c];
+    // Moving a child out of the host drops its shims.
+    document.body.append(a);
+    await Promise.resolve();
+    r.out = [a.parentNode === document.body, Object.hasOwn(a, 'parentNode'), Object.hasOwn(a, 'parentElement')];
+    return r;
+  }, BASIC);
+  expect(result).toEqual({
+    parent: [true, true],
+    heard: true,
+    inserted: true,
+    afterInsert: [['a', 'x', 'b'], true],
+    replaced: true,
+    afterReplace: [['a', 'y', 'b'], true, null, false],
+    removed: true,
+    afterRemove: [['a', 'y'], null, false],
+    foreign: 'NotFoundError',
+    readopted: [['a', 'y', 'b'], true],
+    out: [true, false, false],
+  });
 });
 
 test('snapshots text, borders and nested drawables', async ({ page }) => {
@@ -117,6 +179,76 @@ test('getElementImageDefaultSize returns grid pixels', async ({ page }) => {
     { width: 100, height: 40 },
     { width: 100, height: 40 },
   ]);
+});
+
+test('legacy texElementImage2D: both shapes, layoutsubtree canvases, and no upload before the first snapshot', async ({ page }) => {
+  const ok = await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2'));
+  test.skip(!ok, 'WebGL 2 is unavailable');
+  const result = await page.evaluate(async () => {
+    document.body.innerHTML = `
+      <canvas id="c" width="400" height="200" layoutsubtree><div id="a" style="width:50px;height:20px;background:rgb(255,0,0)"></div></canvas>
+      <canvas id="p" width="400" height="200"></canvas>`;
+    const c = document.getElementById('c') as HTMLCanvasElement;
+    const a = document.getElementById('a')!;
+    await new Promise((r) => c.addEventListener('paint', r, { once: true }));
+    type Legacy = WebGL2RenderingContext & { texElementImage2D(...args: unknown[]): void };
+    const gl = c.getContext('webgl2') as Legacy;
+    const fb = gl.createFramebuffer();
+    /** Uploads into a new texture, then reads its size and a pixel. */
+    const upload = (...args: unknown[]) => {
+      const texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      try {
+        gl.texElementImage2D(...args);
+      } catch (e) {
+        return `${(e as Error).name}`;
+      }
+      const error = gl.getError();
+      const fits = (x: number, y: number) => {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+        return gl.getError() === gl.NO_ERROR;
+      };
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+      const pixel = new Uint8Array(4);
+      gl.readPixels(10, 10, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      let width = 0;
+      let height = 0;
+      while (width < 1024 && fits(width, 0)) width++;
+      while (height < 1024 && fits(0, height)) height++;
+      return { error, size: [width, height], pixel: Array.from(pixel) };
+    };
+    const r: Record<string, unknown> = { length: gl.texElementImage2D.length };
+    r.short = upload(gl.TEXTURE_2D, gl.RGBA8, a);
+    r.long = upload(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, a);
+    // Added and adopted, but not yet snapshotted: the texture is left alone.
+    const b = document.createElement('div');
+    b.style.cssText = 'width:30px;height:30px;background:rgb(0,0,255)';
+    c.appendChild(b);
+    await Promise.resolve();
+    r.pending = upload(gl.TEXTURE_2D, gl.RGBA8, b);
+    r.tooFew = upload(gl.TEXTURE_2D, gl.RGBA8);
+    r.notChild = upload(gl.TEXTURE_2D, gl.RGBA8, document.body);
+    const p = document.getElementById('p') as HTMLCanvasElement;
+    const pgl = p.getContext('webgl2') as Legacy;
+    try {
+      pgl.texElementImage2D(pgl.TEXTURE_2D, pgl.RGBA8, a);
+      r.plainCanvas = 'no error';
+    } catch (e) {
+      r.plainCanvas = (e as Error).name;
+    }
+    return r;
+  });
+  expect(result).toEqual({
+    length: 3,
+    short: { error: 0, size: [100, 40], pixel: [255, 0, 0, 255] },
+    long: { error: 0, size: [100, 40], pixel: [255, 0, 0, 255] },
+    pending: { error: 0, size: [0, 0], pixel: [0, 0, 0, 0] },
+    tooFew: 'TypeError',
+    notChild: 'InvalidStateError',
+    plainCanvas: 'InvalidStateError',
+  });
 });
 
 test('the script build installs and reports status', async ({ page }) => {

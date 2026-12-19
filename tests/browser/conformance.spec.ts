@@ -22,6 +22,41 @@ test('reflects the content attribute', async ({ page }) => {
   expect(result).toEqual(['fallback', 'drawable', 'fallback', 'drawable']);
 });
 
+test('getElementImageDefaultSize throws until the element is first painted', async ({ page }, info) => {
+  const supported = await page.evaluate(() => 'getElementImageDefaultSize' in HTMLCanvasElement.prototype);
+  test.skip(info.project.name === 'native' && !supported, 'This native build predates getElementImageDefaultSize');
+  const result = await page.evaluate(async () => {
+    document.body.innerHTML = '<canvas id="c" width="400" height="200" content="drawable"></canvas>';
+    const c = document.getElementById('c') as HTMLCanvasElement;
+    const el = document.createElement('div');
+    el.setAttribute('drawable', '');
+    el.style.cssText = 'width:50px;height:20px;background:rgb(255,0,0)';
+    const size = () => {
+      try {
+        const s = c.getElementImageDefaultSize(el);
+        return [s.width, s.height];
+      } catch (e) {
+        return `${(e as Error).name}${(e as Error).message.includes('No cached paint record') ? ': no paint record' : ''}`;
+      }
+    };
+    const r: Record<string, unknown> = {};
+    c.appendChild(el);
+    r.sameTask = size();
+    // After mutation observers have run, before the first paint.
+    await Promise.resolve();
+    await Promise.resolve();
+    r.beforePaint = size();
+    await new Promise((res) => c.addEventListener('paint', res, { once: true }));
+    r.afterPaint = size();
+    return r;
+  });
+  expect(result).toEqual({
+    sameTask: 'InvalidStateError: no paint record',
+    beforePaint: 'InvalidStateError: no paint record',
+    afterPaint: [100, 40],
+  });
+});
+
 test('fires paint and draws grid-sized snapshots', async ({ page }) => {
   const result = await page.evaluate(async (html) => {
     document.body.innerHTML = html;
@@ -85,6 +120,60 @@ test('maps source rectangles in CSS pixels', async ({ page }) => {
   expect(result.first).toEqual([0, 0, 255, 255]);
   expect(result.last).toEqual([0, 0, 255, 255]);
   expect(result.beyond).toEqual([0, 0, 0, 0]);
+});
+
+// Negative sizes paint the element in its original orientation: both
+// rectangles are normalised, as drawImage() normalises them. An empty source or
+// destination draws nothing and doesn't throw. Each case is one entry, so a
+// failure shows what native Chromium did.
+test('normalises negative sizes and draws nothing for zero sizes', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    document.body.innerHTML = `
+      <canvas id="c" width="400" height="200" content="drawable">
+        <div id="a" drawable style="width:40px;height:20px;box-sizing:border-box;border-left:20px solid rgb(255,0,0);background:rgb(0,0,255)"></div>
+      </canvas>`;
+    const c = document.getElementById('c') as HTMLCanvasElement;
+    const a = document.getElementById('a')!;
+    await new Promise((r) => c.addEventListener('paint', r, { once: true }));
+    const ctx = c.getContext('2d', { willReadFrequently: true })!;
+    const px = (x: number, y: number) => Array.from(ctx.getImageData(x, y, 1, 1).data);
+    // In grid pixels (scale 2) the element is 80×40: red left half, blue right half.
+    const draw = (...n: number[]) => {
+      ctx.reset();
+      try {
+        (ctx.drawElementImage as unknown as (...args: unknown[]) => unknown).call(ctx, a, ...n);
+      } catch (e) {
+        return `${(e as Error).name}: ${(e as Error).message}`;
+      }
+      return [px(10, 10), px(70, 10), px(90, 10)];
+    };
+    return {
+      negativeDestination: draw(80, 0, -80, 40),
+      negativeDestinationHeight: draw(0, 40, 80, -40),
+      zeroDestinationWidth: draw(0, 0, 0, 40),
+      zeroDestinationHeight: draw(0, 0, 80, 0),
+      negativeSource: draw(40, 0, -40, 20, 0, 0, 80, 40),
+      negativeSourcePart: draw(40, 0, -20, 20, 0, 0, 80, 40),
+      negativeBoth: draw(40, 0, -40, 20, 80, 0, -80, 40),
+      zeroSourceWidth: draw(0, 0, 0, 20, 0, 0, 80, 40),
+      zeroSourceHeight: draw(0, 0, 40, 0, 0, 0, 80, 40),
+    };
+  });
+  const red = [255, 0, 0, 255];
+  const blue = [0, 0, 255, 255];
+  const none = [0, 0, 0, 0];
+  expect(result).toEqual({
+    negativeDestination: [red, blue, none],
+    negativeDestinationHeight: [red, blue, none],
+    zeroDestinationWidth: [none, none, none],
+    zeroDestinationHeight: [none, none, none],
+    negativeSource: [red, blue, none],
+    // CSS px 20..40 of the element, stretched over grid px 0..80.
+    negativeSourcePart: [blue, blue, none],
+    negativeBoth: [red, blue, none],
+    zeroSourceWidth: [none, none, none],
+    zeroSourceHeight: [none, none, none],
+  });
 });
 
 test('reports changed elements after a style change and requestPaint', async ({ page }) => {
@@ -660,4 +749,218 @@ test('changes made together are painted together, even when one snapshot is slow
     return paints;
   });
   expect(result[0]).toEqual(['big', 'small']);
+});
+
+// Spec status (see "Spec status" in docs/LIMITATIONS.md): the tests below pin
+// points a review of the open spec pull request raised. Each says whether it is
+// compared with native Chromium or pins the polyfill's own behaviour.
+
+// Compared with native Chromium. The snapshot is drawn like any image, so the
+// context's transform, globalAlpha, shadow, clip and filter all apply to it.
+test('draws through the canvas drawing model: transform, alpha, shadow, clip and filter', async ({ page }) => {
+  const result = await page.evaluate(async (html) => {
+    document.body.innerHTML = html;
+    const c = document.getElementById('c') as HTMLCanvasElement;
+    const a = document.getElementById('a')!;
+    await new Promise((r) => c.addEventListener('paint', r, { once: true }));
+    const ctx = c.getContext('2d', { willReadFrequently: true })!;
+    const px = (x: number, y: number) => Array.from(ctx.getImageData(x, y, 1, 1).data);
+    const out: Record<string, number[] | null> = {};
+    // #a is 100 × 40 grid pixels by default.
+    ctx.translate(200, 100);
+    ctx.scale(2, 1);
+    ctx.drawElementImage(a, 0, 0);
+    out.transformed = px(390, 130);
+    out.beside = px(190, 110);
+    ctx.reset();
+    ctx.globalAlpha = 0.5;
+    ctx.drawElementImage(a, 0, 0);
+    out.alpha = px(50, 20);
+    ctx.reset();
+    ctx.shadowColor = 'rgb(0,255,0)';
+    ctx.shadowOffsetX = 200;
+    ctx.drawElementImage(a, 0, 0);
+    out.shadow = px(250, 20);
+    out.unshadowed = px(50, 20);
+    ctx.reset();
+    ctx.beginPath();
+    ctx.rect(0, 0, 50, 40);
+    ctx.clip();
+    ctx.drawElementImage(a, 0, 0);
+    out.clipIn = px(40, 20);
+    out.clipOut = px(60, 20);
+    ctx.reset();
+    if (typeof ctx.filter === 'string') {
+      ctx.filter = 'invert(1)';
+      ctx.drawElementImage(a, 0, 0);
+      out.filter = px(50, 20);
+    } else out.filter = null;
+    return out;
+  }, BASIC);
+  expect(result.transformed).toEqual([255, 0, 0, 255]);
+  expect(result.beside).toEqual([0, 0, 0, 0]);
+  expect(result.alpha![0]).toBeGreaterThan(250);
+  expect(result.alpha!.slice(1, 3)).toEqual([0, 0]);
+  expect(Math.abs(result.alpha![3]! - 128)).toBeLessThanOrEqual(2);
+  expect(result.shadow).toEqual([0, 255, 0, 255]);
+  expect(result.unshadowed).toEqual([255, 0, 0, 255]);
+  expect(result.clipIn).toEqual([255, 0, 0, 255]);
+  expect(result.clipOut).toEqual([0, 0, 0, 0]);
+  if (result.filter) expect(result.filter).toEqual([0, 255, 255, 255]);
+});
+
+// Compared with native Chromium. As drawImage does, a zero-sized source or
+// destination draws nothing and doesn't throw, and a negative size is
+// normalised, not mirrored: the image keeps its original direction.
+test('zero-sized rectangles draw nothing; negative ones are normalised, not mirrored', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    // Red left half, blue right half; 80 × 40 grid pixels by default.
+    document.body.innerHTML = `
+      <canvas id="c" width="400" height="200" content="drawable">
+        <div id="a" drawable style="width:40px;height:20px;box-sizing:border-box;border-left:20px solid rgb(255,0,0);background:rgb(0,0,255)"></div>
+      </canvas>`;
+    const c = document.getElementById('c') as HTMLCanvasElement;
+    const a = document.getElementById('a')!;
+    await new Promise((r) => c.addEventListener('paint', r, { once: true }));
+    const ctx = c.getContext('2d', { willReadFrequently: true })!;
+    const px = (x: number, y: number) => Array.from(ctx.getImageData(x, y, 1, 1).data);
+    const draw = (...args: number[]) => {
+      ctx.reset();
+      try {
+        (ctx.drawElementImage as unknown as (e: Element, ...n: number[]) => void).call(ctx, a, ...args);
+      } catch (e) {
+        return `${(e as Error).name}`;
+      }
+      return [px(2, 2), px(78, 2), px(78, 38)];
+    };
+    const empty = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]];
+    return {
+      empty,
+      zeroDestination: draw(0, 0, 0, 40),
+      zeroSource: draw(0, 0, 0, 20, 0, 0),
+      zeroBoth: draw(0, 0, 40, 0, 0, 0, 80, 0),
+      negativeDestination: draw(80, 40, -80, -40),
+      negativeSource: draw(40, 20, -40, -20, 0, 0, 80, 40),
+    };
+  });
+  const red = [255, 0, 0, 255];
+  const blue = [0, 0, 255, 255];
+  expect(result.zeroDestination).toEqual(result.empty);
+  expect(result.zeroSource).toEqual(result.empty);
+  expect(result.zeroBoth).toEqual(result.empty);
+  expect(result.negativeDestination).toEqual([red, blue, blue]);
+  expect(result.negativeSource).toEqual([red, blue, blue]);
+});
+
+// Compared with native Chromium. A drawable's own CSS transform, about any
+// transform-origin, moves its hit region but isn't part of what is drawn.
+test("a drawable's own transform and transform-origin are not drawn", async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    const box = 'width:40px;height:20px;background:rgb(255,0,0)';
+    document.body.innerHTML = `
+      <canvas id="c" width="400" height="200" content="drawable">
+        <div id="corner" drawable style="${box};transform:rotate(90deg);transform-origin:0 0"></div>
+        <div id="centre" drawable style="${box};transform:scale(0.5) translate(10px,5px);transform-origin:100% 100%"></div>
+      </canvas>`;
+    const c = document.getElementById('c') as HTMLCanvasElement;
+    await new Promise((r) => c.addEventListener('paint', r, { once: true }));
+    const ctx = c.getContext('2d', { willReadFrequently: true })!;
+    const px = (x: number, y: number) => Array.from(ctx.getImageData(x, y, 1, 1).data);
+    const draw = (id: string) => {
+      ctx.reset();
+      ctx.drawElementImage(document.getElementById(id)!, 0, 0);
+      // The untransformed box covers grid pixels 0..80 × 0..40.
+      return [px(2, 2), px(78, 38), px(82, 2), px(2, 42)];
+    };
+    return { corner: draw('corner'), centre: draw('centre') };
+  });
+  const red = [255, 0, 0, 255];
+  const none = [0, 0, 0, 0];
+  expect(result.corner).toEqual([red, red, none, none]);
+  expect(result.centre).toEqual([red, red, none, none]);
+});
+
+// What a snapshot holds of effects. Draws one drawable at the origin and reads
+// a pixel in its middle (an error's name if the draw throws).
+async function drawnEffects(page: import('@playwright/test').Page, markup: string, id: string) {
+  return page.evaluate(
+    async ({ markup, id }) => {
+      document.body.innerHTML = `<canvas id="c" width="400" height="200" content="drawable">${markup}</canvas>`;
+      const c = document.getElementById('c') as HTMLCanvasElement;
+      await new Promise((r) => c.addEventListener('paint', r, { once: true }));
+      const ctx = c.getContext('2d', { willReadFrequently: true })!;
+      try {
+        ctx.drawElementImage(document.getElementById(id)!, 0, 0);
+      } catch (e) {
+        return `${(e as Error).name}`;
+      }
+      return Array.from(ctx.getImageData(40, 20, 1, 1).data);
+    },
+    { markup, id },
+  );
+}
+
+const EFFECT_BOX = 'width:40px;height:20px;background:rgb(255,0,0)';
+
+// Compared with native Chromium. The drawable's own opacity and filter are drawn.
+test("a snapshot holds the drawable's own opacity and filter", async ({ page }) => {
+  const own = (await drawnEffects(page, `<div id="own" drawable style="${EFFECT_BOX};opacity:0.5;filter:invert(1)"></div>`, 'own')) as number[];
+  // Inverted red is cyan; opacity 0.5 halves alpha.
+  expect(own.slice(0, 3).map((v) => Math.round(v / 8))).toEqual([0, 32, 32]);
+  expect(Math.abs(own[3]! - 128)).toBeLessThanOrEqual(2);
+});
+
+// Polyfill only. The opacity and filter of an ancestor inside the canvas are
+// left out of the snapshot. Native Chromium is not compared: its renderer
+// crashed ("Target crashed") on this page in CI, with the CanvasDrawElement
+// flag. See "Spec status" in docs/LIMITATIONS.md.
+test("a snapshot leaves out an ancestor's opacity and filter (polyfill only)", async ({ page }, info) => {
+  test.skip(info.project.name === 'native', 'native Chromium crashes on this page');
+  const inner = await drawnEffects(
+    page,
+    `<div style="opacity:0.5;filter:invert(1)"><div id="inner" drawable style="${EFFECT_BOX}"></div></div>`,
+    'inner',
+  );
+  expect(inner).toEqual([255, 0, 0, 255]);
+});
+
+// Polyfill only, not compared with native Chromium. Natively a canvas nested in
+// a drawable reaches the parent's snapshot when its pixels change (the spec
+// review says a frame late). The polyfill copies it only when something else
+// takes a new snapshot of the drawable (docs/LIMITATIONS.md, Snapshots).
+test('a canvas nested in a drawable is copied only when the drawable is snapshotted again (polyfill only)', async ({ page }, info) => {
+  test.skip(info.project.name === 'native', 'pins a documented polyfill limitation');
+  const result = await page.evaluate(async () => {
+    document.body.innerHTML = `
+      <canvas id="c" width="400" height="200" content="drawable">
+        <div id="a" drawable style="width:40px;height:20px">
+          <canvas id="inner" width="20" height="20" style="display:block;width:20px;height:20px"></canvas>
+        </div>
+      </canvas>`;
+    const c = document.getElementById('c') as HTMLCanvasElement;
+    const a = document.getElementById('a')!;
+    const inner = (document.getElementById('inner') as HTMLCanvasElement).getContext('2d')!;
+    const fill = (colour: string) => {
+      inner.fillStyle = colour;
+      inner.fillRect(0, 0, 20, 20);
+    };
+    const paint = () => new Promise((r) => c.addEventListener('paint', r, { once: true }));
+    fill('rgb(255,0,0)');
+    await paint();
+    const ctx = c.getContext('2d', { willReadFrequently: true })!;
+    const drawn = () => {
+      ctx.reset();
+      ctx.drawElementImage(a, 0, 0);
+      return Array.from(ctx.getImageData(10, 10, 1, 1).data);
+    };
+    const first = drawn();
+    fill('rgb(0,0,255)');
+    await new Promise((r) => setTimeout(r, 300));
+    const stale = drawn();
+    const next = paint();
+    a.setAttribute('data-touched', '');
+    await next;
+    return { first, stale, after: drawn() };
+  });
+  expect(result).toEqual({ first: [255, 0, 0, 255], stale: [255, 0, 0, 255], after: [0, 0, 255, 255] });
 });

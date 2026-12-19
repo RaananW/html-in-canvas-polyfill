@@ -8,6 +8,47 @@ polyfill then does nothing. On a browser with only the older origin-trial API
 it holds one line saying so (see [Old origin-trial
 builds](#old-origin-trial-builds)).
 
+## Spec status
+
+The HTML standard's pull request for these APIs,
+[whatwg/html#11588](https://github.com/whatwg/html/pull/11588), is still open,
+and a review of it lists open questions about the normative text. Native
+Chromium and the Web Platform Tests are therefore the reference here, not the
+draft text. Tests in `tests/browser/conformance.spec.ts` that run in the
+`native` project compare the polyfill with Chromium; each one says in a comment
+whether it does that or pins the polyfill's own behaviour. The points the review
+raised:
+
+- **Drawing model.** The snapshot is drawn with `drawImage`, so the context's
+  transform, `globalAlpha`, shadows, clip and `filter` apply to it as to any
+  image, as natively. Tested against native.
+- **`transform-origin`.** A drawable's own CSS transform, about any origin, isn't
+  drawn (tested against native). The geometry a 2D draw sets is
+  `ctx · translate(d) · scale(dsize / ssize) · translate(−s)`, with no
+  `transform-origin` term. Native geometry differs from the explainer (see
+  [Element geometry](#element-geometry)), so that part is tested on the
+  polyfill only.
+- **Zero and negative rectangles.** A zero size draws nothing and doesn't
+  throw; a negative size is normalised and drawn unmirrored, as `drawImage`
+  does (tested against native). Gap: the geometry of a draw with a negative
+  destination size is mirrored, so a point inside the element hits its mirror
+  image. A zero source size leaves the previous geometry in place, and a zero
+  destination size collapses it.
+- **What a snapshot holds.** The drawable's own `opacity` and `filter` are drawn
+  (tested against native). Gap, possibly: those of an ancestor inside the canvas
+  are not. That case is tested on the polyfill only, because native Chromium's
+  renderer crashed on a page with a drawable inside such an ancestor, so what
+  native draws there is not known.
+- **Nested canvases.** The review says nested canvases are a frame stale
+  natively. In the polyfill they are staler: a `<canvas>` inside a drawable is
+  copied only when something else takes a new snapshot (see
+  [Snapshots](#snapshots)). Tested on the polyfill only.
+- **Top-layer descendants** (an open `<dialog>` or popover inside a drawable)
+  aren't handled; they are drawn where they are laid out, if at all. Not tested.
+
+Behaviour will follow the standard once its text settles. Until then, a gap
+found against native Chromium is listed here first and fixed separately.
+
 ## API coverage
 
 | Member | Status |
@@ -17,14 +58,50 @@ builds](#old-origin-trial-builds)).
 | `requestPaint()` | Full. |
 | `CanvasRenderingContext2D.drawElementImage` (all overloads) | Full. Returns `undefined`, as in the spec (native Chromium returns a `DOMMatrix`). Updates the element's geometry from the context transform and destination rectangle unless `preserveElementGeometry` is set. |
 | `captureElementImage()`, `ElementImage` | Full. Transferable to workers, ports and windows with `postMessage` and `structuredClone`, but a worker has to import the polyfill's worker entry (see [Workers](#workers)). Cloning without a transfer list throws `DataCloneError`, as natively. `width` and `height` are kept; Chrome Canary 159 and the explainer have dropped them. |
-| `getElementImageDefaultSize()` | Full (not yet shipped in native Chromium 156). |
+| `getElementImageDefaultSize()` | Full (not yet shipped in native Chromium 156). Throws `InvalidStateError` until the element's first snapshot, as native Chromium does until its first paint. |
 | `OffscreenCanvasRenderingContext2D.drawElementImage` | `ElementImage` sources only, on the main thread and in workers with the worker entry. Automatic geometry works for canvases transferred with `transferControlToOffscreen()` on the main thread, not yet from a worker. |
 | `updateElementGeometry`, `clearElementGeometry`, `getElementTransform` | Full on `HTMLCanvasElement`, following the explainer (see [Element geometry](#element-geometry)). |
 | `OffscreenCanvas.updateElementGeometry` / `clearElementGeometry`, `elementgeometryupdate`, `ElementGeometryUpdateEvent` | Main thread only. Updates are batched in a microtask, then announced on the placeholder canvas. Calls from a worker check their argument and do nothing; natively (Canary 159) they move the element's hit region. |
 | `OffscreenCanvas.getElementImageDefaultSize` | Full, in workers too (Canary 159 has it; Chromium 156 doesn't). |
 | `WebGLRenderingContext` / `WebGL2RenderingContext` `.texElementSubImage2D` | Main thread and workers with the worker entry. RGBA/UNSIGNED_BYTE uploads only (see [WebGL and WebGPU](#webgl-and-webgpu)). |
 | `GPUQueue.drawElementImageToTexture` | Main thread and workers with the worker entry. Full otherwise, including source rectangles, `size`, `premultipliedAlpha`, and color formats that `copyExternalImageToTexture` accepts. |
-| Legacy `texElementImage2D`, `GPUQueue.copyElementImageToTexture` | Not provided. Native Chromium 156 has them with shapes that differ from the explainer. |
+| Legacy `texElementImage2D` | Main thread only, for engines released against Chromium 138–156, such as three.js r187. Both shapes: `(target, internalformat, element)` and `(target, level, internalformat, format, type, element)`. Accepts `layoutsubtree` canvases, and leaves the texture unchanged until the element's first snapshot (see [WebGL and WebGPU](#webgl-and-webgpu)). Native Chromium 158 no longer has it; the polyfill does nothing there, so such engines don't upload in it. |
+| `GPUQueue.copyElementImageToTexture` | Not provided. Native Chromium 156 has it with a shape that differs from the explainer. |
+
+### Negative and zero sizes in `drawElementImage`
+
+The spec draft asks for an element drawn with a negative width or height to
+keep its original orientation. Native Chromium normalises both rectangles,
+as `drawImage()` does, and draws nothing when either one is empty. The
+polyfill passes the numbers to `drawImage()` unchanged, so its pixels follow
+the same rules in every browser. The conformance tests check negative and
+zero destination sizes, negative and zero source sizes, and both negative at
+once, against native Chromium and the polyfill.
+
+One difference remains. The polyfill's automatic element geometry (the hit
+region) isn't normalised. A negative size mirrors the hit region relative
+to what is painted, and a zero destination size still sets a collapsed
+geometry. Native Chromium normalises the rectangles first and skips the
+geometry update when one is empty. Pass `preserveElementGeometry: true`, or
+set the geometry with `updateElementGeometry()`, when drawing with negative
+or zero sizes.
+
+The spec's text on these cases is still under review, so native behaviour
+may change. If it does, the conformance tests will fail on the native
+Chromium project.
+
+### Web platform tests
+
+The polyfill isn't run against the web platform tests in
+`html/canvas/element/manual/draw-element-image`. They are manual, tentative
+tests. They rely on canvas children being laid out in place, which the
+polyfill imitates by moving them (see below), and running them would need a
+separate harness and a checkout of the suite. The repository's conformance
+tests use native Chromium as the reference instead, since it is the only
+engine that implements the API. Failures in Firefox's own native
+implementation don't apply here: the polyfill never runs where the API is
+native. This is worth revisiting if the suite gains automated tests for the
+API.
 
 ## How content is laid out
 
@@ -55,10 +132,15 @@ Consequences of the move:
   element or its id (`canvas > .item`, `#chart .item`) no longer match.
 - `canvas.children`, `firstElementChild`, `lastElementChild`,
   `childElementCount`, `querySelector()` and `querySelectorAll()` list the
-  moved children. A moved child's `parentElement` is the canvas, and
-  `closest()` from inside the host continues from the canvas, so
-  `el.closest('canvas')` finds it. Node-level reads (`childNodes`,
-  `firstChild`, `parentNode`, `contains()`) see the real tree.
+  moved children. A moved element's `parentNode` and `parentElement` are the
+  canvas, as natively, so engine checks such as `el.parentNode === canvas`
+  (three.js) pass. `closest()` from inside the host continues from the
+  canvas, so `el.closest('canvas')` finds it. Node-level reads on the canvas
+  (`childNodes`, `firstChild`, `contains()`) and on moved text nodes see the
+  real tree, and events travel through the host.
+- `canvas.insertBefore()`, `removeChild()` and `replaceChild()` act on the
+  host when the child or reference node is a moved child, so
+  `el.parentNode.removeChild(el)` keeps working.
 - Children are moved with `moveBefore()` where available, so focus, iframes
   and animations survive the move. Content moved into the canvas is adopted
   on the next mutation callback, or immediately when it's passed to
@@ -137,6 +219,13 @@ Chromium.
   texture must have an RGBA8 or SRGB8_ALPHA8 format. Native Chromium also
   accepts RGBA16F and RGBA32F textures. `UNPACK_FLIP_Y_WEBGL` and
   `UNPACK_PREMULTIPLY_ALPHA_WEBGL` apply. Out-of-range uploads set `INVALID_VALUE`, as in native Chromium.
+- The legacy `texElementImage2D` allocates the texture at the element's
+  default size and fills it with `texImage2D(…, canvas)`, so the
+  `UNPACK_*` flags apply too. The 3-argument shape uploads RGBA/UNSIGNED_BYTE
+  into the internal format it's given. Snapshots arrive a few frames after an
+  element is added, later than native paint records, so until the first one
+  the call leaves the texture unchanged rather than throw. The `paint` event
+  that follows says when to upload again; three.js r187 waits for it.
 - `drawElementImageToTexture` uses `copyExternalImageToTexture`, so the
   texture needs `COPY_DST` and `RENDER_ATTACHMENT` usage. Missing usage or an
   out-of-range copy is a WebGPU validation error, not an exception. Like

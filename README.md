@@ -1,5 +1,7 @@
 # @underglass/html-in-canvas-polyfill
 
+[![npm](https://img.shields.io/npm/v/@underglass/html-in-canvas-polyfill)](https://www.npmjs.com/package/@underglass/html-in-canvas-polyfill)
+
 An open-source, engine-agnostic polyfill for the WICG
 [HTML-in-Canvas](https://github.com/WICG/html-in-canvas) proposal. It aims to
 work as well as possible in browsers without native support, and it documents
@@ -18,6 +20,30 @@ its limitations clearly.
 > native Chromium, [Underglass](https://github.com/RaananW/underglass) and
 > the WICG WebGPU jelly slider run through the polyfill, and perf budgets guard paint latency. See
 > [docs/PLAN.md](docs/PLAN.md) and [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
+
+## Why not html2canvas or dom-to-image?
+
+Libraries such as html2canvas and dom-to-image turn an element into an image
+through their own API, when you ask for one. This package is a polyfill for
+the proposed standard instead:
+
+- **Same API as the proposal.** You write code against the WICG API
+  (`content="drawable"`, the `paint` event, `requestPaint()`,
+  `drawElementImage`, and the rest listed under [Goals](#goals)). The same code
+  runs on the native implementation where a browser has it.
+- **Nothing to remove later.** Where the browser supports HTML-in-Canvas
+  natively, the polyfill does nothing.
+- **Drawn elements stay live.** Elements drawn into the canvas remain
+  clickable and focusable where they're drawn, through element geometry, and
+  are drawn again when they change.
+- **Not a screenshot library.** It draws children of a `content="drawable"`
+  canvas, not arbitrary parts of the page. If you need a one-off image of any
+  element, a screenshot library is the better fit.
+
+It has real limits: snapshots lag DOM changes by a few frames, some content
+(cross-origin resources without CORS, iframes, video) isn't drawn, and canvas
+children are moved into a sibling host element. All of them are listed in
+[docs/LIMITATIONS.md](docs/LIMITATIONS.md).
 
 ## Usage
 
@@ -129,8 +155,11 @@ build, and `--external` for the Underglass demos. Each snapshot is also an
 panel.
 
 The Playwright project `native` runs the conformance tests against Chromium
-with `--enable-blink-features=CanvasDrawElement`. The other projects run the
-same tests against the polyfill. When Chrome Canary is installed (macOS
+with `--enable-blink-features=CanvasDrawElement`, and checks that `install()`
+leaves the native API in place. The other projects run the same tests against
+the polyfill. Chrome 157 ships HTML-in-Canvas, so the flag is needed only while
+Playwright's bundled Chromium is older than 157. Once it is 157 or later, empty
+`NATIVE_FLAGS` in `tests/browser/helpers.ts` to drop the flag. When Chrome Canary is installed (macOS
 default path, or set `CANARY_PATH`), the `canary` project runs Underglass and
 the WICG jelly slider on the full native API and compares each with the
 polyfill in the same browser.
@@ -140,7 +169,8 @@ polyfill in the same browser.
 - Implement the spec API surface: `content="drawable"`, `drawable`, `paint` /
   `requestPaint()`, `drawElementImage`, `captureElementImage`,
   `texElementSubImage2D`, `drawElementImageToTexture`, and element geometry.
-- Never override native support.
+- Never override native support. Chrome 157 and later have it, and the
+  `native` test project checks that `install()` leaves it alone.
 - Work with any engine or plain 2D canvas, WebGL and WebGPU.
 - Keep limitations explicit. They're listed in
   [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
