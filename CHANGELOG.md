@@ -6,7 +6,37 @@ only affect browsers without it.
 
 ## Unreleased
 
+### Added
+
+- **Legacy `texElementImage2D`:** WebGL contexts get the `texElementImage2D`
+  of Chromium 138–156, in both shapes, for engines released against it.
+  three.js r187 uploads `HTMLTexture`s only through it, so they now render.
+  It accepts `layoutsubtree` canvases, and leaves the texture unchanged until
+  the element's first snapshot. Native Chromium 158 no longer has the method,
+  and the polyfill does nothing there, so those engines still don't upload in
+  it.
+
+### Fixed
+
+- **Moved children report the canvas as `parentNode`:** in auto mode a canvas
+  child moved into the host now reports the canvas as its `parentNode`, as it
+  already did for `parentElement`. three.js checks
+  `element.parentNode !== canvas` before each `HTMLTexture` upload; the check
+  failed every frame before, so nothing uploaded. `canvas.insertBefore()`,
+  `removeChild()` and `replaceChild()` now act on the host for moved
+  children, so `el.parentNode.removeChild(el)` keeps working.
+- **`getElementImageDefaultSize()` before the first paint:** it now throws
+  `InvalidStateError` ("No cached paint record") until the element has a
+  snapshot, as native Chromium does until its first paint. It returned the
+  layout size before. three.js after r187 relies on that error to wait; it
+  called `texElementSubImage2D` too early instead, which threw.
+
 ### Tests
+
+- **Engine upload paths:** `tests/browser/engines.spec.ts` runs the
+  `HTMLTexture` upload code of three.js r187 and of its development branch,
+  and the HTML element upload of PlayCanvas 2.25.0, copied from their source,
+  and checks the uploaded pixels and texture size.
 
 - **Native support is left alone:** a new browser test in the `native`
   project checks that `install()` without `force` reports `native: true` and

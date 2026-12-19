@@ -37,7 +37,7 @@ vi.mock('../../src/snapshot/serializer.js', () => ({
   },
 }));
 
-const { CanvasState } = await import('../../src/host/canvas-state.js');
+const { CanvasState, unshimParent } = await import('../../src/host/canvas-state.js');
 
 const flush = async () => {
   await Promise.resolve();
@@ -53,6 +53,9 @@ function setup(innerHTML: string) {
     onError: vi.fn(),
     sheetFor: () => null,
   });
+  // happy-dom builds event paths from the public `parentNode`, which auto mode
+  // points at the canvas; browsers dispatch through the real tree (the host).
+  for (const child of state.host.children) unshimParent(child);
   canvas.addEventListener('paint', (e) => {
     const tags: Record<string, string | undefined> = {};
     for (const [el, rec] of state.snapshots) {

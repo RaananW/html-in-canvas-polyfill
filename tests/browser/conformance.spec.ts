@@ -22,6 +22,41 @@ test('reflects the content attribute', async ({ page }) => {
   expect(result).toEqual(['fallback', 'drawable', 'fallback', 'drawable']);
 });
 
+test('getElementImageDefaultSize throws until the element is first painted', async ({ page }, info) => {
+  const supported = await page.evaluate(() => 'getElementImageDefaultSize' in HTMLCanvasElement.prototype);
+  test.skip(info.project.name === 'native' && !supported, 'This native build predates getElementImageDefaultSize');
+  const result = await page.evaluate(async () => {
+    document.body.innerHTML = '<canvas id="c" width="400" height="200" content="drawable"></canvas>';
+    const c = document.getElementById('c') as HTMLCanvasElement;
+    const el = document.createElement('div');
+    el.setAttribute('drawable', '');
+    el.style.cssText = 'width:50px;height:20px;background:rgb(255,0,0)';
+    const size = () => {
+      try {
+        const s = c.getElementImageDefaultSize(el);
+        return [s.width, s.height];
+      } catch (e) {
+        return `${(e as Error).name}${(e as Error).message.includes('No cached paint record') ? ': no paint record' : ''}`;
+      }
+    };
+    const r: Record<string, unknown> = {};
+    c.appendChild(el);
+    r.sameTask = size();
+    // After mutation observers have run, before the first paint.
+    await Promise.resolve();
+    await Promise.resolve();
+    r.beforePaint = size();
+    await new Promise((res) => c.addEventListener('paint', res, { once: true }));
+    r.afterPaint = size();
+    return r;
+  });
+  expect(result).toEqual({
+    sameTask: 'InvalidStateError: no paint record',
+    beforePaint: 'InvalidStateError: no paint record',
+    afterPaint: [100, 40],
+  });
+});
+
 test('fires paint and draws grid-sized snapshots', async ({ page }) => {
   const result = await page.evaluate(async (html) => {
     document.body.innerHTML = html;

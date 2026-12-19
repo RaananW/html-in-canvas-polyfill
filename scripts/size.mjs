@@ -10,9 +10,11 @@ const entries = [
   // 23 KB: an es2022 target, #private class members and unused code removed (23.46 → 22.58 KB).
   // 22 KB: the worker messaging wrappers moved to ./messaging (22.58 → 21.59 KB).
   // 22.5 KB: correctness fixes (SVG, shadow roots, lifecycle) and frame/hover/caret/GPU optimizations (21.59 → 22.24 KB).
-  { entry: 'src/index.ts', budget: Number(process.env.SIZE_BUDGET_KB ?? 22.5) },
+  // 23 KB: engine compatibility for three.js and PlayCanvas (parentNode on moved children, canvas child-list redirects,
+  // default-size parity, legacy texElementImage2D) (22.48 → 22.91 KB).
+  { entry: 'src/index.ts', budget: Number(process.env.SIZE_BUDGET_KB ?? 23) },
   // Everything: the main entry with messaging, as ./auto and the script-tag build ship it.
-  { entry: 'src/auto.ts', budget: Number(process.env.AUTO_SIZE_BUDGET_KB ?? 23.5) },
+  { entry: 'src/auto.ts', budget: Number(process.env.AUTO_SIZE_BUDGET_KB ?? 24) },
   // On its own; on top of the main entry it adds about 1.1 KB, the rest is shared.
   { entry: 'src/messaging.ts', budget: Number(process.env.MESSAGING_SIZE_BUDGET_KB ?? 2) },
   { entry: 'src/worker.ts', budget: Number(process.env.WORKER_SIZE_BUDGET_KB ?? 4) },

@@ -6,7 +6,7 @@
 // Carets use `var(--hic-caret)`, so one serialized tree renders both blink
 // phases by changing the variable on the wrapper.
 
-import { computedStyle, hiddenBox, isElement, isTextInput, offsetTo, px, TEXT_LAYOUT_PROPS, XHTML_NS } from '../dom.js';
+import { computedStyle, hiddenBox, isElement, isTextInput, offsetTo, px, realParent, TEXT_LAYOUT_PROPS, XHTML_NS } from '../dom.js';
 
 /** The custom property carets are painted with. */
 export const CARET_VAR = '--hic-caret';
@@ -143,8 +143,8 @@ function offsetIn(el: HTMLElement, root: Element): { x: number; y: number } {
   const b = offsetTo(root as HTMLElement);
   let x = a.x - b.x;
   let y = a.y - b.y;
-  // `parentNode`: relocated canvas children report the canvas as `parentElement`.
-  for (let n = el.parentNode; isElement(n); n = n.parentNode) {
+  // The real tree: relocated canvas children report the canvas as their parent.
+  for (let n = realParent(el); isElement(n); n = realParent(n)) {
     x -= n.scrollLeft;
     y -= n.scrollTop;
     if (n === root) break;

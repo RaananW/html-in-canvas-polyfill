@@ -6,8 +6,9 @@ Target API: current WICG explainer (`content="drawable"`, `drawable`, `paint` /
 `updateElementGeometry` / `clearElementGeometry` / `getElementTransform`,
 `getElementImageDefaultSize`). Keep older names (`layoutsubtree`,
 `drawElement`) as aliases; the spec is moving, so the API layer must stay
-thin. Native Chromium's `texElementImage2D` and `copyElementImageToTexture`
-have shapes the explainer doesn't define, so they aren't aliased.
+thin. Native Chromium's `copyElementImageToTexture` has a shape the explainer
+doesn't define, so it isn't aliased. Its legacy `texElementImage2D` is
+provided, because released engines (three.js r187) upload only through it.
 
 ## Core idea: two cooperating layers
 

@@ -1,4 +1,4 @@
-import { composedParent, computedStyle, HOST_ATTR, isElement, px, reverseTreeOrder, TEXT_LAYOUT_PROPS } from '../dom.js';
+import { composedParent, computedStyle, HOST_ATTR, isElement, px, realParent, reverseTreeOrder, TEXT_LAYOUT_PROPS } from '../dom.js';
 import { Geometry } from '../geometry/state.js';
 import { CanvasPaintEvent } from '../paint/event.js';
 import { SnapshotRecord } from '../snapshot/record.js';
@@ -148,7 +148,7 @@ export class CanvasState {
       this.host.setAttribute(HOST_ATTR, '');
       canvas.after(this.host);
       this.adoptChildren();
-      Object.defineProperties(canvas, childShims(this.host));
+      Object.defineProperties(canvas, childShims(canvas, this.host));
     }
     hostStates.set(this.host, this);
     this.geometry = new Geometry({
@@ -228,9 +228,7 @@ export class CanvasState {
       } catch {
         host.appendChild(child);
       }
-      if (isElement(child) && !Object.hasOwn(child, 'parentElement')) {
-        Object.defineProperty(child, 'parentElement', parentShim(canvas, host));
-      }
+      shimParent(child, canvas, host);
     }
     this.#structureChanged = true;
     this.#allDirty = true;
@@ -243,7 +241,7 @@ export class CanvasState {
   isDrawable(el: Element): boolean {
     if (el.hasAttribute('drawable')) return true;
     // The legacy `layoutsubtree` API made every child drawable.
-    return this.#legacy && el.parentNode === this.host;
+    return this.#legacy && realParent(el) === this.host;
   }
 
   /** The nearest drawable at or above `node` within this host, or null. */
@@ -363,7 +361,7 @@ export class CanvasState {
         else this.#styleChanges.set(d, new Set([el]));
       } else if (el.contains(d)) {
         this.#styleChanges.set(d, 'all');
-      } else if (el.parentNode?.contains(d) && (siblings ??= pageRules(el.ownerDocument)?.siblings ?? true)) {
+      } else if (realParent(el)?.contains(d) && (siblings ??= pageRules(el.ownerDocument)?.siblings ?? true)) {
         // A sibling of an element containing the drawable.
         this.#styleChanges.set(d, 'all');
       }
@@ -742,7 +740,7 @@ export class CanvasState {
     hostStates.delete(this.host);
     if (this.mode === 'auto') {
       for (const name of CHILD_SHIMS) delete (this.canvas as unknown as Record<string, unknown>)[name];
-      for (const child of this.host.children) delete (child as unknown as Record<string, unknown>).parentElement;
+      for (const child of this.host.children) unshimParent(child);
       while (this.host.firstChild) this.canvas.appendChild(this.host.firstChild);
       this.host.remove();
     } else if (this.#hostStyleBackup === null) {
@@ -753,35 +751,80 @@ export class CanvasState {
   }
 }
 
-const CHILD_SHIMS = ['children', 'firstElementChild', 'lastElementChild', 'childElementCount', 'querySelector', 'querySelectorAll'] as const;
+const CHILD_READS = ['children', 'firstElementChild', 'lastElementChild', 'childElementCount', 'querySelector', 'querySelectorAll'] as const;
+const CHILD_SHIMS = [...CHILD_READS, 'insertBefore', 'removeChild', 'replaceChild'] as const;
 
 /**
  * Auto mode: element-level child reads on the canvas see the relocated
  * children, so code such as `for (const el of canvas.children)` keeps working.
  * Node-level reads (`firstChild`, `childNodes`) still see the canvas itself.
+ * Moved children report the canvas as their parent, so `insertBefore`,
+ * `removeChild` and `replaceChild` act on the host when the child or
+ * reference node is in it: `el.parentNode.removeChild(el)` keeps working.
  */
-function childShims(host: HTMLElement): PropertyDescriptorMap {
+function childShims(canvas: HTMLCanvasElement, host: HTMLElement): PropertyDescriptorMap {
   const shims: PropertyDescriptorMap = {};
-  for (const name of CHILD_SHIMS) {
+  for (const name of CHILD_READS) {
     shims[name] = name.startsWith('query')
       ? { value: (selectors: string) => host[name as 'querySelector'](selectors), configurable: true, writable: true }
       : { get: () => host[name], configurable: true };
   }
+  const { insertBefore, removeChild, replaceChild } = Node.prototype;
+  const inHost = (node: unknown): node is Node => node instanceof Node && realParent(node) === host;
+  const value = (fn: (...args: never[]) => unknown): PropertyDescriptor => ({ value: fn, configurable: true, writable: true });
+  shims.insertBefore = value(<T extends Node>(node: T, child: Node | null): T => {
+    if (!inHost(child)) return insertBefore.call(canvas, node, child) as T;
+    host.insertBefore(node, child);
+    shimParent(node, canvas, host);
+    return node;
+  });
+  shims.removeChild = value(<T extends Node>(child: T): T => {
+    if (!inHost(child)) return removeChild.call(canvas, child) as T;
+    host.removeChild(child);
+    unshimParent(child);
+    return child;
+  });
+  shims.replaceChild = value(<T extends Node>(node: Node, child: T): T => {
+    if (!inHost(child)) return replaceChild.call(canvas, node, child) as T;
+    host.replaceChild(node, child);
+    unshimParent(child);
+    shimParent(node, canvas, host);
+    return child;
+  });
   return shims;
 }
 
-let nativeParentElement: (() => HTMLElement | null) | undefined;
+const PARENT_SHIMS = ['parentNode', 'parentElement'] as const;
+let nativeParents: Record<(typeof PARENT_SHIMS)[number], () => Node | null> | undefined;
 
-/** Auto mode: a relocated child still reports the canvas as its parent element. */
-function parentShim(canvas: HTMLCanvasElement, host: HTMLElement): PropertyDescriptor {
-  nativeParentElement ??= Object.getOwnPropertyDescriptor(Node.prototype, 'parentElement')!.get!;
-  return {
-    get(this: Node) {
-      const parent = nativeParentElement!.call(this);
-      return parent === host ? canvas : parent;
-    },
-    configurable: true,
+/**
+ * Auto mode: a relocated child still reports the canvas as its `parentNode`
+ * and `parentElement`, as it would natively. Engines check
+ * `el.parentNode === canvas` before uploading. The polyfill reads the real
+ * tree with `realParent()`.
+ */
+export function shimParent(node: Node, canvas: HTMLCanvasElement, host: HTMLElement): void {
+  if (!isElement(node)) return;
+  nativeParents ??= {
+    parentNode: Object.getOwnPropertyDescriptor(Node.prototype, 'parentNode')!.get!,
+    parentElement: Object.getOwnPropertyDescriptor(Node.prototype, 'parentElement')!.get!,
   };
+  for (const name of PARENT_SHIMS) {
+    if (Object.hasOwn(node, name)) continue;
+    const read = nativeParents[name];
+    Object.defineProperty(node, name, {
+      get(this: Node) {
+        const parent = read.call(this);
+        return parent === host ? canvas : parent;
+      },
+      configurable: true,
+    });
+  }
+}
+
+/** Removes the parent shims from a child that left an auto-mode host. */
+export function unshimParent(node: Node): void {
+  for (const name of PARENT_SHIMS) delete (node as unknown as Record<string, unknown>)[name];
 }
 
 function findAuthoringHost(canvas: HTMLCanvasElement): HTMLElement | null {

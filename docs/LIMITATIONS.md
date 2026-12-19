@@ -56,14 +56,15 @@ found against native Chromium is listed here first and fixed separately.
 | `requestPaint()` | Full. |
 | `CanvasRenderingContext2D.drawElementImage` (all overloads) | Full. Returns `undefined`, as in the spec (native Chromium returns a `DOMMatrix`). Updates the element's geometry from the context transform and destination rectangle unless `preserveElementGeometry` is set. |
 | `captureElementImage()`, `ElementImage` | Full. Transferable to workers, ports and windows with `postMessage` and `structuredClone`, but a worker has to import the polyfill's worker entry (see [Workers](#workers)). Cloning without a transfer list throws `DataCloneError`, as natively. `width` and `height` are kept; Chrome Canary 159 and the explainer have dropped them. |
-| `getElementImageDefaultSize()` | Full (not yet shipped in native Chromium 156). |
+| `getElementImageDefaultSize()` | Full (not yet shipped in native Chromium 156). Throws `InvalidStateError` until the element's first snapshot, as native Chromium does until its first paint. |
 | `OffscreenCanvasRenderingContext2D.drawElementImage` | `ElementImage` sources only, on the main thread and in workers with the worker entry. Automatic geometry works for canvases transferred with `transferControlToOffscreen()` on the main thread, not yet from a worker. |
 | `updateElementGeometry`, `clearElementGeometry`, `getElementTransform` | Full on `HTMLCanvasElement`, following the explainer (see [Element geometry](#element-geometry)). |
 | `OffscreenCanvas.updateElementGeometry` / `clearElementGeometry`, `elementgeometryupdate`, `ElementGeometryUpdateEvent` | Main thread only. Updates are batched in a microtask, then announced on the placeholder canvas. Calls from a worker check their argument and do nothing; natively (Canary 159) they move the element's hit region. |
 | `OffscreenCanvas.getElementImageDefaultSize` | Full, in workers too (Canary 159 has it; Chromium 156 doesn't). |
 | `WebGLRenderingContext` / `WebGL2RenderingContext` `.texElementSubImage2D` | Main thread and workers with the worker entry. RGBA/UNSIGNED_BYTE uploads only (see [WebGL and WebGPU](#webgl-and-webgpu)). |
 | `GPUQueue.drawElementImageToTexture` | Main thread and workers with the worker entry. Full otherwise, including source rectangles, `size`, `premultipliedAlpha`, and color formats that `copyExternalImageToTexture` accepts. |
-| Legacy `texElementImage2D`, `GPUQueue.copyElementImageToTexture` | Not provided. Native Chromium 156 has them with shapes that differ from the explainer. |
+| Legacy `texElementImage2D` | Main thread only, for engines released against Chromium 138–156, such as three.js r187. Both shapes: `(target, internalformat, element)` and `(target, level, internalformat, format, type, element)`. Accepts `layoutsubtree` canvases, and leaves the texture unchanged until the element's first snapshot (see [WebGL and WebGPU](#webgl-and-webgpu)). Native Chromium 158 no longer has it; the polyfill does nothing there, so such engines don't upload in it. |
+| `GPUQueue.copyElementImageToTexture` | Not provided. Native Chromium 156 has it with a shape that differs from the explainer. |
 
 ### Negative and zero sizes in `drawElementImage`
 
@@ -129,10 +130,15 @@ Consequences of the move:
   element or its id (`canvas > .item`, `#chart .item`) no longer match.
 - `canvas.children`, `firstElementChild`, `lastElementChild`,
   `childElementCount`, `querySelector()` and `querySelectorAll()` list the
-  moved children. A moved child's `parentElement` is the canvas, and
-  `closest()` from inside the host continues from the canvas, so
-  `el.closest('canvas')` finds it. Node-level reads (`childNodes`,
-  `firstChild`, `parentNode`, `contains()`) see the real tree.
+  moved children. A moved element's `parentNode` and `parentElement` are the
+  canvas, as natively, so engine checks such as `el.parentNode === canvas`
+  (three.js) pass. `closest()` from inside the host continues from the
+  canvas, so `el.closest('canvas')` finds it. Node-level reads on the canvas
+  (`childNodes`, `firstChild`, `contains()`) and on moved text nodes see the
+  real tree, and events travel through the host.
+- `canvas.insertBefore()`, `removeChild()` and `replaceChild()` act on the
+  host when the child or reference node is a moved child, so
+  `el.parentNode.removeChild(el)` keeps working.
 - Children are moved with `moveBefore()` where available, so focus, iframes
   and animations survive the move. Content moved into the canvas is adopted
   on the next mutation callback, or immediately when it's passed to
@@ -211,6 +217,13 @@ Chromium.
   texture must have an RGBA8 or SRGB8_ALPHA8 format. Native Chromium also
   accepts RGBA16F and RGBA32F textures. `UNPACK_FLIP_Y_WEBGL` and
   `UNPACK_PREMULTIPLY_ALPHA_WEBGL` apply. Out-of-range uploads set `INVALID_VALUE`, as in native Chromium.
+- The legacy `texElementImage2D` allocates the texture at the element's
+  default size and fills it with `texImage2D(…, canvas)`, so the
+  `UNPACK_*` flags apply too. The 3-argument shape uploads RGBA/UNSIGNED_BYTE
+  into the internal format it's given. Snapshots arrive a few frames after an
+  element is added, later than native paint records, so until the first one
+  the call leaves the texture unchanged rather than throw. The `paint` event
+  that follows says when to upload again; three.js r187 waits for it.
 - `drawElementImageToTexture` uses `copyExternalImageToTexture`, so the
   texture needs `COPY_DST` and `RENDER_ATTACHMENT` usage. Missing usage or an
   out-of-range copy is a WebGPU validation error, not an exception. Like
