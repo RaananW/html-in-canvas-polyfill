@@ -22,7 +22,9 @@ test('reflects the content attribute', async ({ page }) => {
   expect(result).toEqual(['fallback', 'drawable', 'fallback', 'drawable']);
 });
 
-test('getElementImageDefaultSize throws until the element is first painted', async ({ page }) => {
+test('getElementImageDefaultSize throws until the element is first painted', async ({ page }, info) => {
+  const supported = await page.evaluate(() => 'getElementImageDefaultSize' in HTMLCanvasElement.prototype);
+  test.skip(info.project.name === 'native' && !supported, 'This native build predates getElementImageDefaultSize');
   const result = await page.evaluate(async () => {
     document.body.innerHTML = '<canvas id="c" width="400" height="200" content="drawable"></canvas>';
     const c = document.getElementById('c') as HTMLCanvasElement;

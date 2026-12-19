@@ -182,6 +182,8 @@ test('getElementImageDefaultSize returns grid pixels', async ({ page }) => {
 });
 
 test('legacy texElementImage2D: both shapes, layoutsubtree canvases, and no upload before the first snapshot', async ({ page }) => {
+  const ok = await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2'));
+  test.skip(!ok, 'WebGL 2 is unavailable');
   const result = await page.evaluate(async () => {
     document.body.innerHTML = `
       <canvas id="c" width="400" height="200" layoutsubtree><div id="a" style="width:50px;height:20px;background:rgb(255,0,0)"></div></canvas>

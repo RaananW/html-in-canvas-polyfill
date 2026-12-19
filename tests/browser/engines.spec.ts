@@ -7,6 +7,8 @@ import { load } from './helpers';
 // so its default size is 100×40.
 test.beforeEach(async ({ page }) => {
   await load(page, false);
+  const ok = await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2'));
+  test.skip(!ok, 'WebGL 2 is unavailable');
 });
 
 /** Runs the engine's upload once a frame while it wants one, until it has uploaded after a paint; then reads the texture. */
