@@ -66,6 +66,69 @@ test('2D draws update geometry unless preserveElementGeometry is set', async ({ 
   expect(result.preserved).toEqual(result.rotated);
 });
 
+// Polyfill only, like this whole file. Pins the polyfill's draw geometry,
+// ctx · translate(d) · scale(dsize / ssize) · translate(−s): it has no
+// transform-origin term, whatever the element's own transform and origin.
+test('draw geometry has no transform-origin term (polyfill only)', async ({ page }) => {
+  const result = await page.evaluate(() => {
+    const c = document.getElementById('c') as HTMLCanvasElement;
+    const a = document.getElementById('a')!;
+    const ctx = c.getContext('2d')!;
+    const t = () => {
+      const m = c.getElementTransform(a);
+      return [m.a, m.b, m.c, m.d, m.e, m.f].map((v) => Math.round(v * 1000) / 1000 + 0);
+    };
+    const out: number[][] = [];
+    for (const origin of ['0 0', '50% 50%', '100% 100%']) {
+      a.style.transform = 'rotate(30deg) scale(0.5)';
+      a.style.transformOrigin = origin;
+      ctx.resetTransform();
+      ctx.drawElementImage(a, 20, 10);
+      out.push(t());
+      ctx.translate(100, 50);
+      ctx.rotate(Math.PI / 2);
+      ctx.drawElementImage(a, 0, 0);
+      out.push(t());
+    }
+    return out;
+  });
+  const plain = [1, 0, 0, 1, 10, 5];
+  const rotated = [0, 1, -1, 0, 50, 25];
+  expect(result).toEqual([plain, rotated, plain, rotated, plain, rotated]);
+});
+
+// Polyfill only, like this whole file. Pins today's geometry for degenerate
+// rectangles. A zero source size leaves the last geometry in place; a zero
+// destination size collapses it. A negative destination size mirrors the
+// geometry, while drawImage draws the pixels normalised and unmirrored (see
+// the conformance test), so hits inside the element land mirrored: a known
+// gap, listed under "Spec status" in docs/LIMITATIONS.md.
+test('draw geometry for zero and negative rectangles (polyfill only)', async ({ page }) => {
+  const result = await page.evaluate(() => {
+    const c = document.getElementById('c') as HTMLCanvasElement;
+    const a = document.getElementById('a')!;
+    const ctx = c.getContext('2d')!;
+    const t = () => {
+      const m = c.getElementTransform(a);
+      return [m.a, m.b, m.c, m.d, m.e, m.f].map((v) => Math.round(v * 1000) / 1000 + 0);
+    };
+    const out: Record<string, number[]> = {};
+    ctx.drawElementImage(a, 20, 10);
+    out.before = t();
+    ctx.drawElementImage(a, 0, 0, 0, 20, 0, 0);
+    out.zeroSource = t();
+    ctx.drawElementImage(a, 0, 0, 0, 40);
+    out.zeroDestination = t();
+    ctx.drawElementImage(a, 100, 0, -100, 40);
+    out.negativeDestination = t();
+    return out;
+  });
+  expect(result.before).toEqual([1, 0, 0, 1, 10, 5]);
+  expect(result.zeroSource).toEqual(result.before);
+  expect(result.zeroDestination).toEqual([0, 0, 0, 1, 0, 0]);
+  expect(result.negativeDestination).toEqual([-1, 0, 0, 1, 50, 0]);
+});
+
 test('hit testing follows transform and clip', async ({ page }) => {
   const result = await page.evaluate(() => {
     const c = document.getElementById('c') as HTMLCanvasElement;

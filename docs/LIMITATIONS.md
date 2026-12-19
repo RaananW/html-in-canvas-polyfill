@@ -6,6 +6,47 @@ be explicit where it can't. At runtime, `HTMLInCanvasPolyfill.limitations` (or
 It is empty when the browser supports the API natively, because the polyfill
 then does nothing.
 
+## Spec status
+
+The HTML standard's pull request for these APIs,
+[whatwg/html#11588](https://github.com/whatwg/html/pull/11588), is still open,
+and a review of it lists open questions about the normative text. Native
+Chromium and the Web Platform Tests are therefore the reference here, not the
+draft text. Tests in `tests/browser/conformance.spec.ts` that run in the
+`native` project compare the polyfill with Chromium; each one says in a comment
+whether it does that or pins the polyfill's own behaviour. The points the review
+raised:
+
+- **Drawing model.** The snapshot is drawn with `drawImage`, so the context's
+  transform, `globalAlpha`, shadows, clip and `filter` apply to it as to any
+  image, as natively. Tested against native.
+- **`transform-origin`.** A drawable's own CSS transform, about any origin, isn't
+  drawn (tested against native). The geometry a 2D draw sets is
+  `ctx · translate(d) · scale(dsize / ssize) · translate(−s)`, with no
+  `transform-origin` term. Native geometry differs from the explainer (see
+  [Element geometry](#element-geometry)), so that part is tested on the
+  polyfill only.
+- **Zero and negative rectangles.** A zero size draws nothing and doesn't
+  throw; a negative size is normalised and drawn unmirrored, as `drawImage`
+  does (tested against native). Gap: the geometry of a draw with a negative
+  destination size is mirrored, so a point inside the element hits its mirror
+  image. A zero source size leaves the previous geometry in place, and a zero
+  destination size collapses it.
+- **What a snapshot holds.** The drawable's own `opacity` and `filter` are drawn
+  (tested against native). Gap, possibly: those of an ancestor inside the canvas
+  are not. That case is tested on the polyfill only, because native Chromium's
+  renderer crashed on a page with a drawable inside such an ancestor, so what
+  native draws there is not known.
+- **Nested canvases.** The review says nested canvases are a frame stale
+  natively. In the polyfill they are staler: a `<canvas>` inside a drawable is
+  copied only when something else takes a new snapshot (see
+  [Snapshots](#snapshots)). Tested on the polyfill only.
+- **Top-layer descendants** (an open `<dialog>` or popover inside a drawable)
+  aren't handled; they are drawn where they are laid out, if at all. Not tested.
+
+Behaviour will follow the standard once its text settles. Until then, a gap
+found against native Chromium is listed here first and fixed separately.
+
 ## API coverage
 
 | Member | Status |
