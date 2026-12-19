@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { defineConfig, devices } from '@playwright/test';
+import { NATIVE_FLAGS } from './tests/browser/helpers';
 
 const PORT = Number(process.env.PORT ?? 4173);
 // Chrome Canary with the full native API, for Underglass. Set CANARY_PATH
@@ -28,12 +29,13 @@ export default defineConfig({
     {
       // Native implementation, used as the conformance oracle.
       name: 'native',
-      testMatch: /(conformance|gpu|jelly|perf|underglass|visual|wicg|worker)\.spec\.ts/,
+      testMatch: /(conformance|gpu|jelly|native|perf|underglass|visual|wicg|worker)\.spec\.ts/,
       use: {
         ...devices['Desktop Chrome'],
         channel: 'chromium',
         deviceScaleFactor: 2,
-        launchOptions: { args: ['--enable-blink-features=CanvasDrawElement', '--enable-unsafe-webgpu'] },
+        // NATIVE_FLAGS (tests/browser/helpers.ts) is empty once the bundled Chromium is 157 or later.
+        launchOptions: { args: [...NATIVE_FLAGS, '--enable-unsafe-webgpu'] },
       },
     },
     ...(existsSync(CANARY)
