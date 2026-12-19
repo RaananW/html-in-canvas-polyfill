@@ -60,7 +60,7 @@ or, with control over installation:
 ```js
 import { install } from '@underglass/html-in-canvas-polyfill';
 
-const status = install(); // { native, polyfilled, version, limitations }
+const status = install(); // { native, polyfilled, nativeShape, version, limitations }
 ```
 
 A `<script>` build is also available: `dist/html-in-canvas-polyfill.iife.js`
@@ -68,6 +68,21 @@ A `<script>` build is also available: `dist/html-in-canvas-polyfill.iife.js`
 In every case the polyfill does nothing when the browser supports
 HTML-in-Canvas natively. `install({ force: true })` overrides that for
 testing.
+
+Native support comes in two shapes, and `status.nativeShape` says which one
+the browser has:
+
+- `'current'`: the current spec's API, including `captureElementImage`.
+  `limitations` is empty.
+- `'legacy'`: only the older origin-trial API, as in Chrome builds with the
+  trial or the flag up to about Chrome 156. These have `requestPaint` and
+  `drawElementImage` but not the current names (`captureElementImage`,
+  `texElementSubImage2D`, `content="drawable"`, …). The polyfill still leaves
+  the native API alone, since both would patch the same prototypes;
+  `native` is `true`, `polyfilled` is `false`, and `limitations` has one line
+  saying the current names are missing. Such pages get the current API once
+  the browser updates. `hasNativeSupport()` returns `false` here.
+- `'none'`: no native API; the polyfill installs.
 
 ```html
 <canvas id="canvas" content="drawable">

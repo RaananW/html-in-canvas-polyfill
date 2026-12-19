@@ -254,17 +254,21 @@ test('legacy texElementImage2D: both shapes, layoutsubtree canvases, and no uplo
 test('the script build installs and reports status', async ({ page }) => {
   await page.goto('/tests/browser/fixtures/iife.html');
   const status = await page.evaluate(() => {
-    const s = (window as unknown as { HTMLInCanvasPolyfill: { polyfilled: boolean; limitations: string[]; version: string } })
-      .HTMLInCanvasPolyfill;
+    const s = (
+      window as unknown as {
+        HTMLInCanvasPolyfill: { polyfilled: boolean; nativeShape: string; limitations: string[]; version: string };
+      }
+    ).HTMLInCanvasPolyfill;
     return {
       polyfilled: s.polyfilled,
+      nativeShape: s.nativeShape,
       limitations: s.limitations.length > 0,
       api: typeof CanvasRenderingContext2D.prototype.drawElementImage,
       version: s.version,
     };
   });
   const { version } = JSON.parse(readFileSync('package.json', 'utf8')) as { version: string };
-  expect(status).toEqual({ polyfilled: true, limitations: true, api: 'function', version });
+  expect(status).toEqual({ polyfilled: true, nativeShape: 'none', limitations: true, api: 'function', version });
 });
 
 test('SVG drawables report size, render, and inline <image href>', async ({ page }) => {

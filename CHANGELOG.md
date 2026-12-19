@@ -8,6 +8,13 @@ only affect browsers without it.
 
 ### Added
 
+- **`nativeShape` in the status:** `install()` and `getStatus()` now report
+  `nativeShape`: `'current'`, `'legacy'` (only the older origin-trial API, as
+  in Chrome trial or flag builds up to about 156) or `'none'`. On a legacy
+  browser the polyfill still does not install; `native` is `true` and
+  `limitations` has one line saying the current spec's names are missing.
+  `hasNativeSupport()` now returns `true` only for the current API. See
+  [Old origin-trial builds](docs/LIMITATIONS.md#old-origin-trial-builds).
 - **Legacy `texElementImage2D`:** WebGL contexts get the `texElementImage2D`
   of Chromium 138–156, in both shapes, for engines released against it.
   three.js r187 uploads `HTMLTexture`s only through it, so they now render.

@@ -3,8 +3,10 @@
 The polyfill aims to behave like the native implementation where it can and to
 be explicit where it can't. At runtime, `HTMLInCanvasPolyfill.limitations` (or
 `getStatus().limitations`) lists the gaps that apply to the current browser.
-It is empty when the browser supports the API natively, because the polyfill
-then does nothing.
+It is empty when the browser supports the current API natively, because the
+polyfill then does nothing. On a browser with only the older origin-trial API
+it holds one line saying so (see [Old origin-trial
+builds](#old-origin-trial-builds)).
 
 ## Spec status
 
@@ -417,3 +419,29 @@ the snapshot to a different font than the page uses, so text in that port can
 be wider or narrower than the live DOM. Safari on macOS is not affected. CI
 runs on GPU-less Linux runners: WebGL and WebGPU tests skip when the browser
 has no usable adapter, and text-heavy pixel budgets are looser there.
+
+### Old origin-trial builds
+
+The API changed shape during Chrome's origin trial. Chrome builds with the
+trial or the `CanvasDrawElement` flag up to about Chrome 156 may expose the
+older shape (`layoutsubtree`, `texElementImage2D`, …) without the current
+spec's names (`captureElementImage`, `texElementSubImage2D`,
+`content="drawable"`, …). Native support for this polyfill means the current
+names.
+
+The polyfill tells the two apart by feature test: `requestPaint` and
+`drawElementImage` are in both shapes, `captureElementImage` only in the
+current one. `getStatus().nativeShape` reports the result:
+
+| `nativeShape` | `native` | `polyfilled` | `limitations` |
+|---|---|---|---|
+| `'current'` | `true` | `false` | Empty |
+| `'legacy'` | `true` | `false` | One line: the old trial API is present and the current names are missing |
+| `'none'` | `false` | `true` | The polyfill's own gaps |
+
+On a `'legacy'` browser the polyfill does not install over the native API,
+because both would patch the same canvas prototypes and trial builds are not
+tested. Pages there keep the old API until the browser updates.
+`install({ force: true })` still installs, for testing only. The version range
+is approximate, from Chrome's trial announcements; the feature test, not the
+version, decides.
