@@ -6,6 +6,8 @@ only affect browsers without it.
 
 ## Unreleased
 
+## 1.2.0 (2026-12-21)
+
 ### Added
 
 - **`nativeShape` in the status:** `install()` and `getStatus()` now report
